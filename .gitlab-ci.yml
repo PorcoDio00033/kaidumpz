@@ -16,12 +16,14 @@ build:
     - if: $CI_PIPELINE_SOURCE == "web"
   script:
     - |
-      if ! dkp-pacman -Qg switch-dev >/dev/null 2>&1 || \
-         ! dkp-pacman -Q switch-sdl2 switch-sdl2_ttf switch-libjpeg-turbo >/dev/null 2>&1; then
-        dkp-pacman -Sy --needed --noconfirm switch-dev switch-sdl2 switch-sdl2_ttf switch-libjpeg-turbo
-      fi
-    - curl -fsSL -o /tmp/ounce-install.sh https://raw.githubusercontent.com/ouncebrew/ounce-devkit/main/install.sh
-    - sh /tmp/ounce-install.sh
+      curl -fsSL -o /tmp/ounce.gpg https://pkg.ouncebrew.org/ounce.gpg
+      dkp-pacman-key --add /tmp/ounce.gpg
+      dkp-pacman-key --lsign-key DFEAE7FA965D1E6C0D41D4D75DB9FDBFA4A4DE29
+      awk '/^\[/{in_opt=($0=="[options]")} in_opt{print}' \
+        /opt/devkitpro/pacman/etc/pacman.conf > /tmp/ounce-pacman.conf
+      printf '\n[ounce]\nServer = https://pkg.ouncebrew.org\n' >> /tmp/ounce-pacman.conf
+      dkp-pacman --config /tmp/ounce-pacman.conf -Sy --needed --noconfirm \
+        libounce ouncevk libkaihen
     - |
       if [ -n "$CI_COMMIT_TAG" ]; then
         version=$(sed -n 's/^APP_VERSION *:= *//p' Makefile)
