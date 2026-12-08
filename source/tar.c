@@ -444,6 +444,7 @@ Result tarWriteDirect(const char *output_path, TarArchive *archive,
         ftruncate(fileno(output), (off_t)offset);
     }
     if (fclose(output) != 0 && R_SUCCEEDED(result)) result = io_error();
+    if (R_FAILED(result) && offset == 0) unlink(output_path);
     free(output_buffer);
     return result;
 }

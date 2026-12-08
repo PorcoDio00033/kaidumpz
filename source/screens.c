@@ -430,8 +430,17 @@ static void draw_details(void) {
                            "Update cannot be read: this dump will fail");
             } else if (choice->kind == CONTENT_GAME &&
                        choice->update_index >= 0) {
+                const bool on_card =
+                    g.meta[choice->update_index].storageID ==
+                    NcmStorageId_GameCard;
+                const bool s2e =
+                    is_switch2_edition_programs(&g.game_programs);
                 uiDrawText(128, y + 28, 14, COLOR_MUTED,
-                           "Base + installed update");
+                           on_card
+                               ? (s2e
+                                      ? "Game card + on-card update (Switch 2 Edition)"
+                                      : "Game card + on-card update")
+                               : "Base + installed update");
             } else if (choice->kind == CONTENT_DLC &&
                        choice->update_index >= 0) {
                 /* The update is only merged if FS pairs it with the DLC at
@@ -443,8 +452,22 @@ static void draw_details(void) {
                             g.meta[choice->update_index].version,
                             storage_name(meta->storageID));
             } else if (choice->kind == CONTENT_BASE) {
+                bool has_card_update = false;
+                for (s32 k = 0; k < g.choice_count; ++k) {
+                    if (g.choices[k].kind == CONTENT_GAME &&
+                        g.choices[k].update_index >= 0 &&
+                        g.meta[g.choices[k].update_index].storageID ==
+                            NcmStorageId_GameCard)
+                        has_card_update = true;
+                }
+                const bool s2e =
+                    is_switch2_edition_programs(&g.game_programs);
                 uiDrawText(128, y + 28, 14, COLOR_MUTED,
-                           "Game card base");
+                           has_card_update
+                               ? (s2e
+                                      ? "Game card base only (Switch 1 v1.0.0)"
+                                      : "Game card base only")
+                               : "Game card base");
             } else {
                 uiDrawTextf(128, y + 28, 14, COLOR_MUTED,
                             "Version %u  /  %s", meta->version,
@@ -479,19 +502,39 @@ static void draw_details(void) {
     uiEndFrame();
 }
 
-static void draw_option_row(int y, const char *label, const char *value,
-                            const char *description, bool focused,
-                            uint32_t value_color, uint32_t description_color) {
+static void draw_option_row_sized(int y, int height, const char *label,
+                                  const char *value, const char *description,
+                                  bool focused, uint32_t value_color,
+                                  uint32_t description_color) {
+    const bool compact = height < 88;
     if (focused)
-        uiFillRoundedRect(250, y, 780, 94, 12, COLOR_PANEL_LIGHT);
-    uiDrawText(278, y + 14, 21, COLOR_TEXT, label);
-    uiDrawText(1000 - uiTextWidth(20, value), y + 15, 20,
+        uiFillRoundedRect(250, y, 780, height, 12, COLOR_PANEL_LIGHT);
+    uiDrawText(278, y + (compact ? 10 : 14), 21, COLOR_TEXT, label);
+    uiDrawText(1000 - uiTextWidth(20, value), y + (compact ? 11 : 15), 20,
                value_color ? value_color
                            : focused ? COLOR_ACCENT : COLOR_MUTED,
                value);
-    uiDrawText(278, y + 51, 16,
+    uiDrawText(278, y + (compact ? 43 : 51), 16,
                description_color ? description_color : COLOR_MUTED,
                description);
+}
+
+static bool has_nup_program_choice(void) {
+    return g.output_format == OUTPUT_NUP && g.game_programs.count > 1;
+}
+
+static void current_nup_program_label(char *out, size_t out_size) {
+    if (g.nup_program_index == PROGRAM_INDEX_ALL &&
+        !g.ftp_enabled && !g.usb_enabled) {
+        snprintf(out, out_size, "All programs (%d NUPs)",
+                 g.game_programs.count);
+        return;
+    }
+    const u64 app_id = g.count > 0
+        ? g.applications[g.selected].record.application_id : 0;
+    int slot = resolve_nup_program_slot(&g.game_programs, app_id,
+                                        g.nup_program_index);
+    format_nup_program_label(&g.game_programs, slot, out, out_size);
 }
 
 static const char *output_format_name(void) {
@@ -538,19 +581,24 @@ static void draw_output(void) {
     uiDrawTextf(250, 198, 16, COLOR_MUTED, "%d content item%s selected",
                 selected_content_count(), selected_content_count() == 1 ? "" : "s");
 
+    const bool show_program = has_nup_program_choice();
+    const int row_h = show_program ? 78 : 94;
+    const int row_step = show_program ? 82 : 100;
+    const int row_y0 = show_program ? 224 : 230;
+
     const char *format_description = g.output_format == OUTPUT_EXTRACTED
         ? "Copy ExeFS and RomFS as regular directories."
         : g.output_format == OUTPUT_TAR
             ? "One uncompressed archive, prepared without hashing content."
-            : "One unencrypted NX package containing the selected content.";
-    draw_option_row(230, "Format", output_format_name(), format_description,
-                    g.output_cursor == 0, 0, 0);
+            : "Unencrypted NX package containing the selected content.";
+    draw_option_row_sized(row_y0, row_h, "Format", output_format_name(),
+                          format_description, g.output_cursor == 0, 0, 0);
     bool ftp_unavailable = g.ftp_enabled && !g.ftp_available;
-    draw_option_row(330, "Destination", destination,
-                    destination_description,
-                    g.output_cursor == 1,
-                    ftp_unavailable ? COLOR_ERROR : 0,
-                    ftp_unavailable ? COLOR_ERROR : 0);
+    draw_option_row_sized(row_y0 + row_step, row_h, "Destination", destination,
+                          destination_description,
+                          g.output_cursor == 1,
+                          ftp_unavailable ? COLOR_ERROR : 0,
+                          ftp_unavailable ? COLOR_ERROR : 0);
     const char *icons_description = g.output_format == OUTPUT_NUP
         ? (g.icons_disabled
                ? "Only the main icon is stored in the NUP."
@@ -558,18 +606,31 @@ static void draw_output(void) {
         : (g.icons_disabled
                ? "Only control.nacp is placed next to the game files."
                : "Place icon_<Language>.dat files next to the game files.");
-    draw_option_row(430, "Game icons",
-                    g.icons_disabled ? "Off" : "Included",
-                    icons_description, g.output_cursor == 2, 0, 0);
+    draw_option_row_sized(row_y0 + row_step * 2, row_h, "Game icons",
+                          g.icons_disabled ? "Off" : "Included",
+                          icons_description, g.output_cursor == 2, 0, 0);
+    if (show_program) {
+        char prog_label[64];
+        current_nup_program_label(prog_label, sizeof(prog_label));
+        const char *prog_desc =
+            (g.nup_program_index == PROGRAM_INDEX_ALL &&
+             !g.ftp_enabled && !g.usb_enabled)
+                ? "Write one separate NUP per program on the SD card."
+                : "Which program to pack into this NUP (NUP v1 holds one base).";
+        draw_option_row_sized(row_y0 + row_step * 3, row_h, "Program",
+                              prog_label, prog_desc,
+                              g.output_cursor == 3, 0, 0);
+    }
+    const int hint_y = show_program ? 560 : 542;
     if (g.output_format == OUTPUT_NUP && (g.ftp_enabled || g.usb_enabled))
-        uiDrawText(278, 542, 15, COLOR_MUTED,
+        uiDrawText(278, hint_y, 15, COLOR_MUTED,
                    "Virtual output requires one hashing pass before transfer begins.");
     else if (g.output_format == OUTPUT_TAR && (g.ftp_enabled || g.usb_enabled))
-        uiDrawText(278, 542, 15, COLOR_MUTED,
+        uiDrawText(278, hint_y, 15, COLOR_MUTED,
                    "TAR is available after a quick file inventory; no hash pass needed.");
     else if (g.output_format == OUTPUT_EXTRACTED &&
              (g.ftp_enabled || g.usb_enabled))
-        uiDrawText(278, 542, 15, COLOR_MUTED,
+        uiDrawText(278, hint_y, 15, COLOR_MUTED,
                    "Files are read directly from the selected game content.");
 
     draw_footer("D-Pad", "Select", "A / Left / Right", "Change",
@@ -587,9 +648,18 @@ static void draw_confirm(void) {
     uiDrawTextEllipsized(330, 201, 18, COLOR_MUTED,
                          app->title[0] ? app->title : "Title unavailable", 680);
 
-    uiDrawTextf(250, 256, 16, COLOR_SUBTLE,
-                "CONTENT  /  %d SELECTED  /  %s",
-                selected_content_count(), output_format_short_name());
+    if (has_nup_program_choice()) {
+        char prog_label[64];
+        current_nup_program_label(prog_label, sizeof(prog_label));
+        uiDrawTextf(250, 256, 16, COLOR_SUBTLE,
+                    "CONTENT  /  %d SELECTED  /  %s  /  %s",
+                    selected_content_count(), output_format_short_name(),
+                    prog_label);
+    } else {
+        uiDrawTextf(250, 256, 16, COLOR_SUBTLE,
+                    "CONTENT  /  %d SELECTED  /  %s",
+                    selected_content_count(), output_format_short_name());
+    }
     uiDrawText(250, 286, 16, COLOR_SUBTLE, "DESTINATION");
     uiFillRoundedRect(250, 314, 780, 58, 9, COLOR_BACKGROUND);
     char output_name[256];
@@ -613,6 +683,12 @@ static void draw_confirm(void) {
         if (g.output_format == OUTPUT_EXTRACTED) {
             snprintf(output_path, sizeof(output_path),
                      "sdmc:/switch/KaiDump/dumps/%s/", output_name);
+        } else if (g.output_format == OUTPUT_NUP &&
+                   g.nup_program_index == PROGRAM_INDEX_ALL &&
+                   g.game_programs.count > 1) {
+            snprintf(output_path, sizeof(output_path),
+                     "sdmc:/switch/KaiDump/dumps/%s/ (%d NUP files)",
+                     output_name, g.game_programs.count);
         } else {
             char archive_name[256];
             build_output_name(app,
@@ -640,6 +716,33 @@ static void draw_confirm(void) {
         uiDrawTextEllipsized(270, 430, 17, fails ? COLOR_ERROR : COLOR_WARNING,
                              title, 744);
         draw_wrapped_text(270, 456, 16, 21, COLOR_MUTED, body, 744, 2);
+    } else if (has_nup_program_choice() &&
+               is_switch2_edition_programs(&g.game_programs) &&
+               !(g.nup_program_index == PROGRAM_INDEX_ALL &&
+                 !g.ftp_enabled && !g.usb_enabled)) {
+        const Application *selected_app = &g.applications[g.selected];
+        const int chosen_slot = resolve_nup_program_slot(
+            &g.game_programs, selected_app->record.application_id,
+            g.nup_program_index);
+        const bool merges_shared = chosen_slot >= 0 &&
+            switch2_edition_fallback_program(
+                &g.game_programs, g.game_programs.indices[chosen_slot], NULL);
+        uiDrawText(250, 392, 17, COLOR_TEXT,
+                   "Existing files with matching names will be replaced.");
+        uiFillRoundedRect(250, 420, 780, 84, 9, COLOR_BACKGROUND);
+        uiFillRoundedRect(250, 420, 6, 84, 3,
+                          merges_shared ? COLOR_ACCENT : COLOR_WARNING);
+        uiDrawText(270, 430, 17,
+                   merges_shared ? COLOR_ACCENT : COLOR_WARNING,
+                   merges_shared
+                       ? "Switch 2 Edition: merging shared Switch 1 data"
+                       : "Switch 2 Edition: exporting Switch 1 program only");
+        draw_wrapped_text(
+            270, 456, 16, 21, COLOR_MUTED,
+            merges_shared
+                ? "Shared Switch 1 RomFS files (such as audio) will be merged automatically. Hold R on this game to launch KaiDump for full patched data."
+                : "Only the Switch 1 program will be exported. Pick 'Program 1 (Switch 2)', 'All programs' (SD), TAR, or Extracted for the Switch 2 Edition.",
+            744, 2);
     } else {
         uiDrawText(250, 400, 19, COLOR_TEXT,
                    "Existing files with matching names will be replaced.");
@@ -893,11 +996,13 @@ bool dump_cancelled(PadState *pad) {
 }
 
 int ensure_directory(const char *path) {
-    char work[512];
+    char work[1024];
     size_t length = strlen(path);
     if (length >= sizeof(work)) return ENAMETOOLONG;
     memcpy(work, path, length + 1);
-    for (char *p = work + strlen("sdmc:/"); *p; ++p) {
+    char *start = strncmp(work, "sdmc:/", 6) == 0 ? work + 6 : work;
+    if (*start == '/') ++start;
+    for (char *p = start; *p; ++p) {
         if (*p != '/') continue;
         *p = 0;
         if (mkdir(work, 0777) != 0 && errno != EEXIST) return errno;
@@ -1024,12 +1129,15 @@ bool handle_input(u64 down, PadState *pad) {
         if (down & HidNpadButton_B) {
             uiClearImage();
             g.selected_icon_loaded = false;
+            g.meta_count = 0;
+            g.meta_application_id = 0;
             g.screen = SCREEN_TITLES;
         } else if ((down & HidNpadButton_A) && g.choice_count > 0) {
             g.choices[g.content_cursor].selected =
                 !g.choices[g.content_cursor].selected;
         } else if ((down & HidNpadButton_X) && selected_content_count() > 0) {
             g.output_cursor = 0;
+            refresh_selected_programs();
             refresh_ftp_availability();
             g.screen = SCREEN_OUTPUT;
         } else if (g.choice_count > 0) {
@@ -1046,6 +1154,8 @@ bool handle_input(u64 down, PadState *pad) {
             return true;
         }
     } else if (g.screen == SCREEN_OUTPUT) {
+        const s32 max_row = has_nup_program_choice() ? 3 : 2;
+        if (g.output_cursor > max_row) g.output_cursor = max_row;
         if (down & HidNpadButton_B) {
             g.screen = SCREEN_DETAILS;
         } else if (down & HidNpadButton_X) {
@@ -1058,10 +1168,27 @@ bool handle_input(u64 down, PadState *pad) {
         } else if (down & HidNpadButton_AnyUp) {
             if (g.output_cursor > 0) --g.output_cursor;
         } else if (down & HidNpadButton_AnyDown) {
-            if (g.output_cursor < 2) ++g.output_cursor;
+            if (g.output_cursor < max_row) ++g.output_cursor;
         } else if (down & (HidNpadButton_A | HidNpadButton_AnyLeft |
                            HidNpadButton_AnyRight)) {
-            if (g.output_cursor == 2) {
+            if (g.output_cursor == 3 && has_nup_program_choice()) {
+                const bool allow_all = !g.ftp_enabled && !g.usb_enabled;
+                const int options = g.game_programs.count + (allow_all ? 1 : 0);
+                const u64 app_id = g.count > 0
+                    ? g.applications[g.selected].record.application_id : 0;
+                int cur = (allow_all && g.nup_program_index == PROGRAM_INDEX_ALL)
+                    ? g.game_programs.count
+                    : resolve_nup_program_slot(&g.game_programs, app_id,
+                                               g.nup_program_index);
+                if (cur < 0) cur = 0;
+                if (down & HidNpadButton_AnyLeft)
+                    cur = (cur + options - 1) % options;
+                else
+                    cur = (cur + 1) % options;
+                g.nup_program_index = (allow_all && cur == g.game_programs.count)
+                    ? PROGRAM_INDEX_ALL
+                    : g.game_programs.indices[cur];
+            } else if (g.output_cursor == 2) {
                 g.icons_disabled = !g.icons_disabled;
             } else if (g.output_cursor == 0) {
                 if (down & HidNpadButton_AnyLeft)
@@ -1069,6 +1196,8 @@ bool handle_input(u64 down, PadState *pad) {
                                       OUTPUT_FORMAT_COUNT;
                 else
                     g.output_format = (g.output_format + 1) % OUTPUT_FORMAT_COUNT;
+                if (!has_nup_program_choice() && g.output_cursor > 2)
+                    g.output_cursor = 2;
             } else {
                 if (!g.ftp_enabled && !g.usb_enabled) {
                     refresh_ftp_availability();
@@ -1079,6 +1208,9 @@ bool handle_input(u64 down, PadState *pad) {
                 } else {
                     g.usb_enabled = false;
                 }
+                if ((g.ftp_enabled || g.usb_enabled) &&
+                    g.nup_program_index == PROGRAM_INDEX_ALL)
+                    g.nup_program_index = PROGRAM_INDEX_AUTO;
             }
         } else return true;
     } else if (g.screen == SCREEN_CONFIRM) {

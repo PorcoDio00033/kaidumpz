@@ -1,0 +1,66 @@
+stages:
+  - build
+  - release
+
+variables:
+  DEVKITPRO: /opt/devkitpro
+  PACKAGE_REGISTRY_URL: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/kaidump/${CI_COMMIT_TAG}"
+
+build:
+  stage: build
+  image: devkitpro/devkita64:latest
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^[0-9]+\.[0-9]+\.[0-9]+$/
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "web"
+  script:
+    - |
+      if ! dkp-pacman -Qg switch-dev >/dev/null 2>&1 || \
+         ! dkp-pacman -Q switch-sdl2 switch-sdl2_ttf switch-libjpeg-turbo >/dev/null 2>&1; then
+        dkp-pacman -Sy --needed --noconfirm switch-dev switch-sdl2 switch-sdl2_ttf switch-libjpeg-turbo
+      fi
+    - curl -fsSL -o /tmp/ounce-install.sh https://raw.githubusercontent.com/ouncebrew/ounce-devkit/main/install.sh
+    - sh /tmp/ounce-install.sh
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        version=$(sed -n 's/^APP_VERSION *:= *//p' Makefile)
+        if [ "$version" != "$CI_COMMIT_TAG" ]; then
+          echo "ERROR: Tag $CI_COMMIT_TAG does not match APP_VERSION $version in Makefile"
+          exit 1
+        fi
+      fi
+    - make -j"$(nproc)"
+    - test -f KaiDump.nro
+    - sha256sum KaiDump.nro
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        curl --fail --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+          --upload-file KaiDump.nro \
+          "${PACKAGE_REGISTRY_URL}/KaiDump.nro"
+      fi
+  artifacts:
+    name: "KaiDump-${CI_COMMIT_REF_SLUG}"
+    paths:
+      - KaiDump.nro
+    expire_in: 30 days
+
+release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  needs:
+    - job: build
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^[0-9]+\.[0-9]+\.[0-9]+$/
+  script:
+    - echo "Publishing KaiDump ${CI_COMMIT_TAG}"
+  release:
+    tag_name: "$CI_COMMIT_TAG"
+    name: "KaiDump $CI_COMMIT_TAG"
+    description: "KaiDump $CI_COMMIT_TAG for Nintendo Switch 2 (kaiHEN). Download KaiDump.nro below and copy it to sdmc:/switch/KaiDump/KaiDump.nro. See S2E_CHANGES.md for the full changelog."
+    assets:
+      links:
+        - name: "KaiDump.nro"
+          url: "${PACKAGE_REGISTRY_URL}/KaiDump.nro"
+          filepath: "/KaiDump.nro"
+          link_type: "package"

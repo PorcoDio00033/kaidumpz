@@ -1,4 +1,6 @@
 #include "app_internal.h"
+#include <unistd.h>
+#include <switch/crypto/sha256.h>
 
 /* Filesystem walking and extracted-file output. */
 
@@ -215,6 +217,249 @@ static Result copy_filesystem_tree(FsFileSystem *filesystem, const char *source,
     return result;
 }
 
+typedef struct {
+    char name[FS_MAX_PATH];
+    u64 size;
+    u8 sha256[SUBSDK_HASH_SIZE];
+    bool has_digest;
+    bool is_kaihen_builtin;
+} DirectExefsFile;
+
+static Result hash_fs_file(FsFileSystem *filesystem, const char *src, u64 size,
+                           u8 out_sha256[SUBSDK_HASH_SIZE],
+                           bool *out_has_digest,
+                           bool *out_is_kaihen_builtin, PadState *pad) {
+    *out_has_digest = false;
+    *out_is_kaihen_builtin = false;
+    if (!size) return 0;
+    FsFile input = {0};
+    Result result = fsFsOpenFile(filesystem, src, FsOpenMode_Read, &input);
+    if (R_FAILED(result)) return result;
+
+    uint8_t *small_copy = NULL;
+    if (size <= KAIHEN_BUILTIN_SUBSDK_MAX_SIZE)
+        small_copy = malloc((size_t)size);
+
+    Sha256Context ctx;
+    sha256ContextCreate(&ctx);
+    u64 offset = 0;
+    while (offset < size) {
+        u64 wanted = size - offset;
+        if (wanted > COPY_BUFFER_SIZE) wanted = COPY_BUFFER_SIZE;
+        u64 got = 0;
+        result = fsFileRead(&input, (s64)offset, g_copy_buffer, wanted,
+                            FsReadOption_None, &got);
+        if (R_FAILED(result) || got == 0) {
+            if (R_SUCCEEDED(result))
+                result = MAKERESULT(Module_Libnx, LibnxError_IoError);
+            break;
+        }
+        if (small_copy && offset + got <= size)
+            memcpy(small_copy + offset, g_copy_buffer, (size_t)got);
+        sha256ContextUpdate(&ctx, g_copy_buffer, (size_t)got);
+        offset += got;
+        if (dump_cancelled(pad)) {
+            result = MAKERESULT(Module_Libnx, KAIDUMP_ERROR_CANCELED);
+            break;
+        }
+    }
+    fsFileClose(&input);
+    if (R_SUCCEEDED(result)) {
+        sha256ContextGetHash(&ctx, out_sha256);
+        *out_has_digest = true;
+        if (small_copy && offset == size)
+            *out_is_kaihen_builtin =
+                is_kaihen_builtin_subsdk_nso(small_copy, (size_t)size);
+    }
+    free(small_copy);
+    return result;
+}
+
+static Result copy_exefs_filesystem(FsFileSystem *filesystem,
+                                    const char *destination, PadState *pad) {
+    int directory_error = ensure_directory(destination);
+    if (directory_error) {
+        log_line("exefs-direct-mkdir destination=%s errno=%d", destination,
+                 directory_error);
+        return MAKERESULT(Module_Libnx, LibnxError_IoError);
+    }
+
+    FsDir directory = {0};
+    Result result = fsFsOpenDirectory(
+        filesystem, "/", FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles,
+        &directory);
+    if (R_FAILED(result)) {
+        log_line("exefs-direct-opendir source=/ result=0x%08x", result);
+        return result;
+    }
+
+    DirectExefsFile *files = NULL;
+    size_t file_count = 0;
+    size_t file_capacity = 0;
+    for (;;) {
+        FsDirectoryEntry entry = {0};
+        s64 count = 0;
+        result = fsDirRead(&directory, &count, 1, &entry);
+        if (R_FAILED(result) || count == 0) break;
+        if (!entry.name[0] || strchr(entry.name, '/') || strchr(entry.name, '\\') ||
+            !strcmp(entry.name, ".") || !strcmp(entry.name, "..")) {
+            result = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+            break;
+        }
+        if (entry.type == FsDirEntryType_Dir) {
+            char src[FS_MAX_PATH], dst[1024], rel[768];
+            int a = snprintf(src, sizeof(src), "/%s", entry.name);
+            int b = snprintf(dst, sizeof(dst), "%s/%s", destination, entry.name);
+            int c = snprintf(rel, sizeof(rel), "exefs/%s", entry.name);
+            if (a < 0 || b < 0 || c < 0 || (size_t)a >= sizeof(src) ||
+                (size_t)b >= sizeof(dst) || (size_t)c >= sizeof(rel)) {
+                result = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+                break;
+            }
+            result = copy_filesystem_tree(filesystem, src, dst, rel, pad);
+            if (R_FAILED(result)) break;
+            continue;
+        }
+        if (entry.type != FsDirEntryType_File) continue;
+        if (entry.file_size < 0) {
+            result = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+            break;
+        }
+        if (file_count == file_capacity) {
+            size_t next = file_capacity ? file_capacity * 2 : 16;
+            DirectExefsFile *grown = realloc(files, next * sizeof(*files));
+            if (!grown) {
+                result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+                break;
+            }
+            files = grown;
+            file_capacity = next;
+        }
+        DirectExefsFile *f = &files[file_count++];
+        memset(f, 0, sizeof(*f));
+        snprintf(f->name, sizeof(f->name), "%s", entry.name);
+        f->size = (u64)entry.file_size;
+        if (is_exefs_subsdk_name(f->name)) {
+            char src[FS_MAX_PATH];
+            int a = snprintf(src, sizeof(src), "/%s", f->name);
+            if (a < 0 || (size_t)a >= sizeof(src)) {
+                result = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+                break;
+            }
+            result = hash_fs_file(filesystem, src, f->size, f->sha256,
+                                  &f->has_digest, &f->is_kaihen_builtin, pad);
+            if (R_FAILED(result)) break;
+        }
+    }
+    fsDirClose(&directory);
+
+    ExefsSubsdkEntry *filter_in = NULL;
+    ExefsSubsdkDecision *decisions = NULL;
+    if (R_SUCCEEDED(result) && file_count > 0) {
+        filter_in = calloc(file_count, sizeof(*filter_in));
+        decisions = calloc(file_count, sizeof(*decisions));
+        if (!filter_in || !decisions) {
+            result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        } else {
+            for (size_t i = 0; i < file_count; ++i) {
+                filter_in[i].name = files[i].name;
+                filter_in[i].size = files[i].size;
+                memcpy(filter_in[i].sha256, files[i].sha256, SUBSDK_HASH_SIZE);
+                filter_in[i].has_digest = files[i].has_digest;
+                filter_in[i].is_kaihen_builtin = files[i].is_kaihen_builtin;
+            }
+            filter_exefs_subsdks(filter_in, file_count, &g.kaihen_subsdks,
+                                 decisions);
+
+            size_t kept_subsdks = 0;
+            bool skipped_any_subsdk = false;
+            for (size_t i = 0; i < file_count; ++i) {
+                if (decisions[i].action != EXEFS_SUBSDK_KEEP) {
+                    skipped_any_subsdk = true;
+                    const char *reason =
+                        decisions[i].action == EXEFS_SUBSDK_SKIP_KAIHEN_BUILTIN
+                            ? "kaihen-builtin"
+                            : decisions[i].action == EXEFS_SUBSDK_SKIP_KAIHEN
+                                ? "kaihen-subsdk" : "duplicate";
+                    log_line("exefs-skip-injected-subsdk name=%s size=%llu reason=%s",
+                             files[i].name, (unsigned long long)files[i].size,
+                             reason);
+                    continue;
+                }
+                if (decisions[i].output_name[0]) ++kept_subsdks;
+                const char *out_name = decisions[i].output_name[0]
+                    ? decisions[i].output_name : files[i].name;
+                char src[FS_MAX_PATH], dst[1024], rel[768];
+                int a = snprintf(src, sizeof(src), "/%s", files[i].name);
+                int b = snprintf(dst, sizeof(dst), "%s/%s", destination,
+                                 out_name);
+                int c = snprintf(rel, sizeof(rel), "exefs/%s", out_name);
+                if (a < 0 || b < 0 || c < 0 || (size_t)a >= sizeof(src) ||
+                    (size_t)b >= sizeof(dst) || (size_t)c >= sizeof(rel)) {
+                    result = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+                    break;
+                }
+
+                FsFile input = {0};
+                result = fsFsOpenFile(filesystem, src, FsOpenMode_Read, &input);
+                FILE *output = R_SUCCEEDED(result) ? fopen(dst, "wb") : NULL;
+                if (R_FAILED(result) || !output) {
+                    log_line("exefs-direct-open source=%s destination=%s result=0x%08x errno=%d",
+                             src, dst, result, errno);
+                    if (serviceIsActive(&input.s)) fsFileClose(&input);
+                    if (output) fclose(output);
+                    if (R_SUCCEEDED(result))
+                        result = MAKERESULT(Module_Libnx, LibnxError_IoError);
+                    break;
+                }
+
+                draw_progress(rel);
+                u64 offset = 0;
+                while (offset < files[i].size) {
+                    u64 wanted = files[i].size - offset;
+                    if (wanted > COPY_BUFFER_SIZE) wanted = COPY_BUFFER_SIZE;
+                    u64 got = 0;
+                    result = fsFileRead(&input, (s64)offset, g_copy_buffer,
+                                        wanted, FsReadOption_None, &got);
+                    if (R_FAILED(result) || got == 0 ||
+                        fwrite(g_copy_buffer, 1, (size_t)got, output) != got) {
+                        if (R_SUCCEEDED(result))
+                            result = MAKERESULT(Module_Libnx, LibnxError_IoError);
+                        break;
+                    }
+                    offset += got;
+                    g.copied_bytes += got;
+                    if (dump_cancelled(pad)) {
+                        result = MAKERESULT(Module_Libnx, KAIDUMP_ERROR_CANCELED);
+                        break;
+                    }
+                }
+                if (fclose(output) != 0 && R_SUCCEEDED(result))
+                    result = MAKERESULT(Module_Libnx, LibnxError_IoError);
+                fsFileClose(&input);
+                if (R_FAILED(result)) break;
+                ++g.copied_files;
+            }
+            if (R_SUCCEEDED(result) && skipped_any_subsdk) {
+                for (size_t n = kept_subsdks; n < 10; ++n) {
+                    char stale[1024];
+                    int len = snprintf(stale, sizeof(stale), "%s/subsdk%zu",
+                                       destination, n);
+                    if (len > 0 && (size_t)len < sizeof(stale) &&
+                        unlink(stale) == 0) {
+                        log_line("exefs-removed-stale-subsdk path=%s", stale);
+                    }
+                }
+            }
+        }
+    }
+
+    free(filter_in);
+    free(decisions);
+    free(files);
+    return result;
+}
+
 static Result copy_selected_exefs(
     const NsApplicationContentMetaStatus *status, const char *destination,
     PadState *pad) {
@@ -223,8 +468,7 @@ static Result copy_selected_exefs(
         &filesystem, g.applications[g.selected].record.application_id,
         status, NULL);
     if (R_SUCCEEDED(result)) {
-        result = copy_filesystem_tree(
-            &filesystem, "/", destination, "exefs", pad);
+        result = copy_exefs_filesystem(&filesystem, destination, pad);
         close_code_filesystem(&filesystem);
     }
     return result;
@@ -260,8 +504,8 @@ static Result copy_selected_romfs(
                 return result;
             }
             /* The export was sized for the merged DLC (see
-               open_patched_addon_storage), so do not switch versions. */
-            fsStorageClose(&storage);
+               open_patched_addon_storage), so do not switch versions.
+               romfsMountFromStorage closes storage on mount failure. */
             return result;
         }
         if (R_VALUE(result) !=
@@ -294,7 +538,7 @@ static Result copy_selected_romfs(
             romfsUnmount("kdrom");
             return result;
         }
-        fsStorageClose(&storage);
+        /* romfsMountFromStorage closes storage on mount failure. */
     }
 
     const Result storage_failure = result;
@@ -313,62 +557,104 @@ static Result copy_selected_romfs(
     return prefer_romfs_failure(storage_failure, result);
 }
 
+static Result export_base_program(
+    const NsApplicationContentMetaStatus *status, const char *package,
+    u8 program_index, PadState *pad) {
+    char destination[576];
+    const u64 application_id =
+        g.applications[g.selected].record.application_id;
+    set_program_index_override(program_index);
+
+    snprintf(destination, sizeof(destination), "%s/exefs", package);
+    Result exefs_result = copy_selected_exefs(status, destination, pad);
+
+    bool cancelled = R_MODULE(exefs_result) == Module_Libnx &&
+                     R_DESCRIPTION(exefs_result) == KAIDUMP_ERROR_CANCELED;
+    Result romfs_result = exefs_result;
+    if (!cancelled) {
+        snprintf(destination, sizeof(destination), "%s/romfs", package);
+        if (program_index > 0) {
+            bool romfs_device = false;
+            romfs_result = mount_base_program_romfs(application_id, status,
+                                                    &romfs_device);
+            if (R_SUCCEEDED(romfs_result)) {
+                romfs_result = copy_tree("kdrom:/", destination, "romfs", pad);
+                unmount_title_romfs("kdrom", romfs_device);
+            }
+        } else {
+            romfs_result = copy_selected_romfs(status, destination, pad);
+        }
+    }
+    set_program_index_override(-1);
+
+    Result result = R_FAILED(exefs_result) ? exefs_result : romfs_result;
+    log_line("selected-base-program-finish id=%016llX index=%u package=%s exefs=0x%08x romfs=0x%08x result=0x%08x",
+             (unsigned long long)status->application_id, program_index,
+             package, exefs_result, romfs_result, result);
+    return result;
+}
+
 Result export_selected_content(
     const NsApplicationContentMetaStatus *status, const char *root,
     PadState *pad) {
     char package[512];
     if (status->meta_type == NcmContentMetaType_Application) {
-        snprintf(package, sizeof(package), "%s/base", root);
-    } else if (status->meta_type == NcmContentMetaType_AddOnContent ||
-               status->meta_type == NcmContentMetaType_DataPatch) {
+        u8 programs[MAX_GAME_PROGRAMS] = {0};
+        char folders[MAX_GAME_PROGRAMS][GAME_FOLDER_SIZE] = {{0}};
+        s32 program_count = status_program_folders(
+            status, "base", programs, folders, MAX_GAME_PROGRAMS);
+        Result result = 0;
+        for (s32 i = 0; i < program_count && R_SUCCEEDED(result); ++i) {
+            snprintf(package, sizeof(package), "%s/%s", root, folders[i]);
+            result = export_base_program(status, package, programs[i], pad);
+        }
+        return result;
+    }
+    if (status->meta_type == NcmContentMetaType_AddOnContent ||
+        status->meta_type == NcmContentMetaType_DataPatch) {
         snprintf(package, sizeof(package), "%s/dlc/%016llX/0", root,
                  (unsigned long long)status->application_id);
     } else {
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
 
-    Result exefs_result = 0;
-    if (status->meta_type == NcmContentMetaType_Application) {
-        char destination[576];
-        snprintf(destination, sizeof(destination), "%s/exefs", package);
-        exefs_result = copy_selected_exefs(status, destination, pad);
-    }
-
-    bool cancelled = R_MODULE(exefs_result) == Module_Libnx &&
-                     R_DESCRIPTION(exefs_result) == KAIDUMP_ERROR_CANCELED;
-    Result romfs_result = exefs_result;
-    if (!cancelled) {
-        char destination[576];
-        snprintf(destination, sizeof(destination), "%s/romfs", package);
-        romfs_result = copy_selected_romfs(status, destination, pad);
-    }
-    Result result = R_FAILED(exefs_result) ? exefs_result : romfs_result;
-    log_line("selected-content-finish id=%016llX type=%u version=%u exefs=0x%08x romfs=0x%08x result=0x%08x",
+    char destination[576];
+    snprintf(destination, sizeof(destination), "%s/romfs", package);
+    Result romfs_result = copy_selected_romfs(status, destination, pad);
+    log_line("selected-content-finish id=%016llX type=%u version=%u romfs=0x%08x",
              (unsigned long long)status->application_id, status->meta_type,
-             status->version, exefs_result, romfs_result, result);
-    return result;
+             status->version, romfs_result);
+    return romfs_result;
 }
 
 static Result export_combined_program(u64 application_id,
-                                      const char *package, PadState *pad) {
+                                      const char *package, int program_index,
+                                      PadState *pad) {
     char destination[576];
 
     const NsApplicationContentMetaStatus *base =
         find_program_status(NcmContentMetaType_Application);
     const NsApplicationContentMetaStatus *update =
-        find_program_status(NcmContentMetaType_Patch);
+        find_active_patch_status(base);
+    const bool patch_omits_program =
+        program_index >= 0 && update && base &&
+        !status_has_program_index(update, (u8)program_index);
 
     /* Mount the RomFS first: if only the base RomFS is available, the ExeFS
        must be the base one too, or the dump mixes two game versions. */
     const bool was_base_only = g.romfs_base_only;
     g.romfs_base_only = false;
     bool romfs_device = false;
-    Result romfs_result = mount_title_romfs(application_id, &romfs_device);
+    Result romfs_result = patch_omits_program
+        ? mount_base_title_romfs(application_id, &romfs_device)
+        : mount_title_romfs(application_id, &romfs_device);
     bool romfs_mounted = R_SUCCEEDED(romfs_result);
-    const bool romfs_base_only = romfs_mounted && g.romfs_base_only;
+    const bool romfs_base_only =
+        !patch_omits_program && romfs_mounted && g.romfs_base_only;
     g.romfs_base_only = was_base_only || romfs_base_only;
 
-    const NsApplicationContentMetaStatus *selected = update ? update : base;
+    const NsApplicationContentMetaStatus *selected =
+        (update && !patch_omits_program) ? update : base;
     if (romfs_base_only && update && base) {
         log_line("exefs-warning base-only: the update RomFS is unavailable; using the base ExeFS to match");
         selected = base;
@@ -382,15 +668,22 @@ static Result export_combined_program(u64 application_id,
     if (R_FAILED(exefs_result) && selected == update && base) {
         log_line("exefs-warning base-only: the update ExeFS could not be opened (0x%08x); using the base ExeFS",
                  exefs_result);
+        const bool had_romfs = romfs_mounted;
+        if (romfs_mounted) {
+            /* Unmount kdrom before opening base ExeFS so any active
+               TemporaryProgramIndexMap from the update RomFS does not collide
+               with base ExeFS's program-index map. */
+            unmount_title_romfs("kdrom", romfs_device);
+            romfs_device = false;
+            romfs_mounted = false;
+        }
         exefs_result = open_title_exefs(&exefs, application_id, base, NULL);
         if (R_SUCCEEDED(exefs_result)) g.exefs_base_only = true;
-        if (R_SUCCEEDED(exefs_result) && romfs_mounted) {
-            /* The mounted RomFS includes the update; with the base ExeFS
+        if (R_SUCCEEDED(exefs_result) && had_romfs) {
+            /* The mounted RomFS included the update; with the base ExeFS
                the dump would mix two game versions, so use the base RomFS
                too. */
             log_line("romfs-warning base-only: the update ExeFS is unavailable; using the base RomFS to match");
-            unmount_title_romfs("kdrom", romfs_device);
-            romfs_device = false;
             romfs_result = mount_base_title_romfs(application_id,
                                                   &romfs_device);
             romfs_mounted = R_SUCCEEDED(romfs_result);
@@ -398,9 +691,10 @@ static Result export_combined_program(u64 application_id,
         }
     }
     if (R_SUCCEEDED(exefs_result)) {
-        snprintf(destination, sizeof(destination), "%s/exefs", package);
-        exefs_result = copy_filesystem_tree(
-            &exefs, "/", destination, "exefs", pad);
+        if (romfs_mounted) {
+            snprintf(destination, sizeof(destination), "%s/exefs", package);
+            exefs_result = copy_exefs_filesystem(&exefs, destination, pad);
+        }
         close_code_filesystem(&exefs);
     }
 
@@ -428,13 +722,34 @@ static Result export_combined_program(u64 application_id,
 
 /* The update half of export_combined_program, without copying: opens its
    RomFS and ExeFS the same way and reports what the dump would contain. */
-static UpdateCheck probe_program_update(u64 application_id,
+static UpdateCheck probe_program_update(u64 application_id, int program_index,
                                         Result *out_result) {
     const NsApplicationContentMetaStatus *base =
         find_program_status(NcmContentMetaType_Application);
     const NsApplicationContentMetaStatus *update =
-        find_program_status(NcmContentMetaType_Patch);
+        find_active_patch_status(base);
     *out_result = 0;
+
+    if (program_index >= 0 && update && base &&
+        !status_has_program_index(update, (u8)program_index)) {
+        bool romfs_device = false;
+        Result romfs_result = mount_base_title_romfs(application_id,
+                                                     &romfs_device);
+        if (R_FAILED(romfs_result)) {
+            *out_result = romfs_result;
+            return UPDATE_CHECK_FAILS;
+        }
+        unmount_title_romfs("kdrom", romfs_device);
+        FsFileSystem exefs = {0};
+        Result exefs_result = open_title_exefs(&exefs, application_id, base,
+                                               NULL);
+        if (R_FAILED(exefs_result)) {
+            *out_result = exefs_result;
+            return UPDATE_CHECK_FAILS;
+        }
+        close_code_filesystem(&exefs);
+        return UPDATE_CHECK_INCLUDED;
+    }
 
     g.romfs_base_only = false;
     bool romfs_device = false;
@@ -457,8 +772,15 @@ static UpdateCheck probe_program_update(u64 application_id,
         return UPDATE_CHECK_INCLUDED;
     }
     /* The export then uses the base ExeFS and, to match it, the base
-       RomFS, which must open on its own. */
+       RomFS, which must both open on their own. */
     *out_result = exefs_result;
+    if (!base) return UPDATE_CHECK_FAILS;
+    exefs_result = open_title_exefs(&exefs, application_id, base, NULL);
+    if (R_FAILED(exefs_result)) {
+        *out_result = exefs_result;
+        return UPDATE_CHECK_FAILS;
+    }
+    close_code_filesystem(&exefs);
     romfs_device = false;
     romfs_result = mount_base_title_romfs(application_id, &romfs_device);
     if (R_FAILED(romfs_result)) {
@@ -497,8 +819,8 @@ void check_game_update(void) {
     for (s32 i = 0; i < count; ++i) {
         if (count > 1) set_program_index_override(programs[i]);
         Result result = 0;
-        const UpdateCheck check = probe_program_update(application_id,
-                                                       &result);
+        const UpdateCheck check = probe_program_update(
+            application_id, count > 1 ? programs[i] : -1, &result);
         if (count > 1) set_program_index_override(-1);
         if (g.romfs_self_matched) g.update_check_self_matched = true;
         log_line("update-check title=%016llX program=%u status=%d result=0x%08x self-match=%u",
@@ -525,7 +847,7 @@ Result export_combined_game(u64 application_id, const char *root,
     s32 program_count = game_program_folders(programs, folders, 8);
     if (program_count <= 1) {
         snprintf(package, sizeof(package), "%s/game", root);
-        return export_combined_program(application_id, package, pad);
+        return export_combined_program(application_id, package, -1, pad);
     }
 
     /* One folder per program: game_switch1/ + game_switch2/ for Switch 2
@@ -534,7 +856,8 @@ Result export_combined_game(u64 application_id, const char *root,
     for (s32 i = 0; i < program_count && R_SUCCEEDED(result); ++i) {
         snprintf(package, sizeof(package), "%s/%s", root, folders[i]);
         set_program_index_override(programs[i]);
-        result = export_combined_program(application_id, package, pad);
+        result = export_combined_program(application_id, package, programs[i],
+                                         pad);
         set_program_index_override(-1);
     }
     return result;

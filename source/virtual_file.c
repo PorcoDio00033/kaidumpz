@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <reent.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -111,7 +112,8 @@ static off_t virtual_seek(struct _reent *r, void *state, off_t position,
     int64_t base = origin == SEEK_SET ? 0
         : origin == SEEK_CUR ? (int64_t)file->position
         : origin == SEEK_END ? (int64_t)g_virtual.size : -1;
-    if (base < 0 || position < -base) {
+    if (base < 0 || position < -base ||
+        (position > 0 && base > INT64_MAX - position)) {
         r->_errno = EINVAL;
         return -1;
     }

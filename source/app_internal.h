@@ -19,6 +19,7 @@
 #include "ftp.h"
 #include "mtp.h"
 #include "nup.h"
+#include "program_select.h"
 #include "source_io.h"
 #include "status.h"
 #include "tar.h"
@@ -27,9 +28,11 @@
 #include "virtual_file.h"
 #include "virtual_tree.h"
 
-#define KAIDUMP_VERSION "1.1.1"
+#ifndef KAIDUMP_VERSION
+#define KAIDUMP_VERSION "1.2.4"
+#endif
 #define MAX_APPLICATIONS 512
-#define MAX_META_STATUS 64
+#define MAX_META_STATUS 256
 #define ROWS_PER_PAGE 10
 #define TITLE_CHARS 512
 #define COPY_BUFFER_SIZE (1024 * 1024)
@@ -38,6 +41,10 @@
 /* The base opens but has no RomFS of its own (an empty or sparse section),
    so the game's data only exists in its update. */
 #define KAIDUMP_ERROR_DATA_IN_UPDATE 203
+/* ExeFS main.npdm ACI0 program ID does not match the target program. */
+#define KAIDUMP_ERROR_EXEFS_MISMATCH 204
+/* Active /kaihen/contents/<id>/ LayeredFS overlay detected. */
+#define KAIDUMP_ERROR_KAIHEN_OVERLAY 205
 #define KAIDUMP_MIN_HEN_PROTOCOL 7
 
 _Static_assert(sizeof(FsCodeInfo) == 0x1a4,
@@ -130,6 +137,7 @@ typedef struct {
     s32 count;
     s32 selected;
     s32 meta_count;
+    u64 meta_application_id;
     ContentChoice choices[MAX_META_STATUS];
     s32 choice_count;
     s32 content_cursor;
@@ -147,6 +155,10 @@ typedef struct {
     OutputFormat output_format;
     /* Output option "Game icons": on unless the user turns it off. */
     bool icons_disabled;
+    /* Programs available for the selected title, and the user's chosen
+       program index for OUTPUT_NUP (PROGRAM_INDEX_AUTO or PROGRAM_INDEX_ALL). */
+    GameProgramList game_programs;
+    u8 nup_program_index;
     bool ftp_enabled;
     bool usb_enabled;
     bool ftp_available;
@@ -173,12 +185,24 @@ typedef struct {
     bool romfs_self_matched;
     /* A selected DLC has an installed update that could not be merged. */
     bool dlc_update_missing;
+    /* Set when a Switch 2 Edition NUP could not mount companion program0
+       RomFS, or had to use base program0 under an updated program1. */
+    bool fallback_romfs_missing;
+    bool fallback_romfs_base_only;
     UpdateCheck update_check;
     Result update_check_result;
     bool update_check_self_matched;
     /* Shown over the details until A is pressed when the update cannot be
        dumped. */
     bool update_popup;
+    /* AddOnContent IDs declared required by the active Control NACP
+       (+0x3070/+0x33c0 and +0x3448..+0x34d0), pre-selected for Switch 2
+       Edition Upgrade Packs. */
+    u64 required_aoc_ids[MAX_META_STATUS];
+    size_t required_aoc_count;
+    bool collect_required_aocs;
+    /* Digests of plugins in sdmc:/kaihen/subsdks* stripped from ExeFS dumps. */
+    KaihenSubsdkSet kaihen_subsdks;
 } AppState;
 
 /* The base cannot be dumped without its update: PartitionNotFound (a stub
@@ -206,6 +230,7 @@ extern Thread g_usb_thread;
 /* Runtime and logging. */
 void refresh_ftp_availability(void);
 size_t load_control_icon(void);
+size_t load_control_icon_from(const char *subdir);
 void log_line(const char *format, ...);
 const char *result_name(Result result);
 void log_result(const char *operation, Result result);
@@ -224,6 +249,8 @@ void load_visible_metadata(void);
 const char *storage_name(u8 id);
 void load_grid_icons(void);
 void load_details(void);
+bool patch_is_active_over_base(const NsApplicationContentMetaStatus *base,
+                               const NsApplicationContentMetaStatus *patch);
 Result load_control_from_content(Application *app);
 void title_from_nacp(Application *app, NacpStruct *nacp);
 
@@ -260,11 +287,24 @@ Result mount_title_romfs(u64 application_id, bool *romfs_device);
 /* The base RomFS without the update (sets g.romfs_base_only when an update
    is installed), so it matches a base ExeFS. */
 Result mount_base_title_romfs(u64 application_id, bool *romfs_device);
+/* Mounts a companion Switch 1 program's RomFS under a separate device name
+   (e.g. "kdrom0") without disturbing the primary "kdrom" mount or its global
+   self/native FS session. Must be unmounted BEFORE unmount_title_romfs(). */
+Result mount_fallback_program_romfs(u64 application_id, u8 program_index,
+                                    bool base_only, const char *device_name,
+                                    bool *romfs_device,
+                                    bool *fallback_base_only);
+void unmount_fallback_program_romfs(const char *device_name, bool romfs_device);
 /* Keeps the more informative of two RomFS open failures (e.g. a missing
    update key over a generic InvalidArgument from a later fallback). */
 Result prefer_romfs_failure(Result kept, Result candidate);
 void unmount_title_romfs(const char *name, bool romfs_device);
+void close_self_filesystem_session(void);
 const NsApplicationContentMetaStatus *find_program_status(u8 meta_type);
+const NsApplicationContentMetaStatus *find_active_patch_status(
+    const NsApplicationContentMetaStatus *base);
+Result query_status_meta_info(const NsApplicationContentMetaStatus *status,
+                              u8 *out_attributes, u8 *out_platform);
 /* The installed update (DataPatch) of a DLC, or NULL. */
 const NsApplicationContentMetaStatus *find_dlc_update(
     const NsApplicationContentMetaStatus *dlc);
@@ -288,16 +328,40 @@ KnownProblem known_problem_for_result(Result result);
 void explain_known_problem(KnownProblem problem, bool self_matched,
                            char *out, size_t size);
 /* Programs of titles with more than one (Switch 2 Editions). */
-#define PROGRAM_INDEX_AUTO 0xff
 void set_program_index_override(int program_index);
 s32 game_program_indices(u8 *out, s32 capacity);
-/* The programs of the "Game" choice and the output folder of each, relative
-   to the dump root: game/, or game_switch1/ + game_switch2/ for Switch 2
-   Editions. Always returns at least one program. */
+void load_status_programs(const NsApplicationContentMetaStatus *status,
+                          GameProgramList *out);
+void load_status_programs_with_base(
+    const NsApplicationContentMetaStatus *status,
+    const NsApplicationContentMetaStatus *base,
+    GameProgramList *out);
+/* Refreshes g.game_programs to match the currently selected Game/Base choice. */
+void refresh_selected_programs(void);
+/* The programs of a given content status and the output folder of each,
+   relative to the dump root: <prefix>/, or <prefix>_switch1/ +
+   <prefix>_switch2/ for Switch 2 Editions. Always returns at least one. */
 #define GAME_FOLDER_SIZE 40
+s32 status_program_folders(const NsApplicationContentMetaStatus *status,
+                           const char *prefix, u8 *programs,
+                           char (*folders)[GAME_FOLDER_SIZE], s32 capacity);
+s32 status_program_folders_with_base(
+    const NsApplicationContentMetaStatus *status,
+    const NsApplicationContentMetaStatus *base,
+    const char *prefix, u8 *programs,
+    char (*folders)[GAME_FOLDER_SIZE], s32 capacity);
 s32 game_program_folders(u8 *programs, char (*folders)[GAME_FOLDER_SIZE],
                          s32 capacity);
+bool status_has_program_index(const NsApplicationContentMetaStatus *status,
+                              u8 program_index);
+bool find_active_kaihen_overlay(u64 application_id, char *out_path,
+                                size_t out_path_size);
+Result mount_base_program_romfs(u64 application_id,
+                                const NsApplicationContentMetaStatus *status,
+                                bool *romfs_device);
 void set_control_id_offset(u8 id_offset);
+void set_control_base_only(bool base_only);
+void load_kaihen_subsdk_set(KaihenSubsdkSet *out);
 /* Serialized NUP application meta TLVs (name, icon, ...) for the selected
    title; include_version adds the NACP and display version. */
 /* The control files of extracted and TAR output: control.nacp and, unless

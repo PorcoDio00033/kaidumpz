@@ -22,9 +22,16 @@ void free_control_icons(void) {
     g_control_icon_count = 0;
 }
 
-static void capture_control_icons(void) {
+static void capture_control_icons_from(const char *subdir) {
     free_control_icons();
-    DIR *directory = opendir("kdctl:/");
+    char dir_path[FS_MAX_PATH];
+    if (subdir && subdir[0]) {
+        int dir_len = snprintf(dir_path, sizeof(dir_path), "kdctl:/%s", subdir);
+        if (dir_len < 0 || (size_t)dir_len >= sizeof(dir_path)) return;
+    } else {
+        snprintf(dir_path, sizeof(dir_path), "kdctl:/");
+    }
+    DIR *directory = opendir(dir_path);
     if (!directory) return;
     struct dirent *entry;
     while ((entry = readdir(directory)) != NULL &&
@@ -36,7 +43,9 @@ static void capture_control_icons(void) {
         const size_t language_length = length - 9;
         if (language_length >= sizeof(icon->language)) continue;
         char path[FS_MAX_PATH];
-        int written = snprintf(path, sizeof(path), "kdctl:/%s", entry->d_name);
+        int written = (subdir && subdir[0])
+            ? snprintf(path, sizeof(path), "kdctl:/%s/%s", subdir, entry->d_name)
+            : snprintf(path, sizeof(path), "kdctl:/%s", entry->d_name);
         if (written < 0 || (size_t)written >= sizeof(path)) continue;
         struct stat file_info;
         if (stat(path, &file_info) != 0 || file_info.st_size <= 0 ||
@@ -57,12 +66,20 @@ static void capture_control_icons(void) {
         ++g_control_icon_count;
     }
     closedir(directory);
-    log_line("control-icons captured=%d", g_control_icon_count);
+    log_line("control-icons subdir=%s captured=%d",
+             (subdir && subdir[0]) ? subdir : "/", g_control_icon_count);
 }
 
-size_t load_control_icon(void) {
-    if (g_capture_control_icons) capture_control_icons();
-    DIR *directory = opendir("kdctl:/");
+size_t load_control_icon_from(const char *subdir) {
+    if (g_capture_control_icons) capture_control_icons_from(subdir);
+    char dir_path[FS_MAX_PATH];
+    if (subdir && subdir[0]) {
+        int dir_len = snprintf(dir_path, sizeof(dir_path), "kdctl:/%s", subdir);
+        if (dir_len < 0 || (size_t)dir_len >= sizeof(dir_path)) return 0;
+    } else {
+        snprintf(dir_path, sizeof(dir_path), "kdctl:/");
+    }
+    DIR *directory = opendir(dir_path);
     if (!directory) return 0;
 
     size_t icon_size = 0;
@@ -73,7 +90,9 @@ size_t load_control_icon(void) {
             strcmp(entry->d_name + length - 4, ".dat")) continue;
 
         char path[FS_MAX_PATH];
-        int written = snprintf(path, sizeof(path), "kdctl:/%s", entry->d_name);
+        int written = (subdir && subdir[0])
+            ? snprintf(path, sizeof(path), "kdctl:/%s/%s", subdir, entry->d_name)
+            : snprintf(path, sizeof(path), "kdctl:/%s", entry->d_name);
         if (written < 0 || (size_t)written >= sizeof(path)) continue;
         struct stat file_info;
         if (stat(path, &file_info) != 0 || file_info.st_size <= 0 ||
@@ -89,7 +108,8 @@ size_t load_control_icon(void) {
         bool jpeg = icon_size == (size_t)file_info.st_size &&
                     icon_size >= 2 && icon[0] == 0xff && icon[1] == 0xd8;
         fclose(file);
-        log_line("control-icon file=%s size=%zu jpeg=%u",
+        log_line("control-icon subdir=%s file=%s size=%zu jpeg=%u",
+                 (subdir && subdir[0]) ? subdir : "/",
                  entry->d_name, icon_size, jpeg);
         if (jpeg) {
             g.control_icon = icon;
@@ -100,6 +120,10 @@ size_t load_control_icon(void) {
     }
     closedir(directory);
     return icon_size;
+}
+
+size_t load_control_icon(void) {
+    return load_control_icon_from(NULL);
 }
 
 static Mutex g_log_mutex;
@@ -128,6 +152,10 @@ const char *result_name(Result result) {
         case 0x7d202: return "PartitionNotFound";
         case R_VALUE(MAKERESULT(Module_Libnx, KAIDUMP_ERROR_DATA_IN_UPDATE)):
             return "DataOnlyInUpdate";
+        case R_VALUE(MAKERESULT(Module_Libnx, KAIDUMP_ERROR_EXEFS_MISMATCH)):
+            return "ExefsProgramIdMismatch";
+        case R_VALUE(MAKERESULT(Module_Libnx, KAIDUMP_ERROR_KAIHEN_OVERLAY)):
+            return "KaihenOverlayActive";
         case 0x7d802: return "NcaExternalKeyNotFound";
         case 0x1fb402: return "RomNcaHeaderSignature1VerificationFailed";
         case 0x235e02: return "InvalidNcaId";

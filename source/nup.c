@@ -8,6 +8,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#ifdef __SWITCH__
+#include <sys/statvfs.h>
+#endif
 
 #include <switch/crypto/sha256.h>
 
@@ -15,6 +18,7 @@
 #define NUP_NO_DIR UINT32_MAX
 #define NUP_ALIGN 16
 #define NUP_CANCELED MAKERESULT(Module_Libnx, 200)
+#define NUP_FAT32_LIMIT MAKERESULT(Module_Libnx, 202)
 
 typedef struct {
     bool directory;
@@ -309,6 +313,346 @@ static Result scan_directory(Plan *plan, const char *path, const char *name,
     return result;
 }
 
+typedef struct {
+    char *name;
+    char *path;
+    uint64_t size;
+    uint8_t sha256[SUBSDK_HASH_SIZE];
+    bool has_digest;
+    bool is_kaihen_builtin;
+} ExefsCandidate;
+
+static Result hash_exefs_candidate(const char *path, uint64_t size,
+                                   uint8_t out_sha256[SUBSDK_HASH_SIZE],
+                                   bool *out_has_digest,
+                                   bool *out_is_kaihen_builtin,
+                                   NupCancelCallback cancelled,
+                                   void *cancel_user) {
+    *out_has_digest = false;
+    *out_is_kaihen_builtin = false;
+    if (!size) return 0;
+    FILE *file = fopen(path, "rb");
+    if (!file) return io_error();
+    uint8_t *buf = malloc(64 * 1024);
+    if (!buf) {
+        fclose(file);
+        return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    }
+    Sha256Context ctx;
+    sha256ContextCreate(&ctx);
+    uint64_t offset = 0;
+    Result result = 0;
+    while (offset < size) {
+        if (cancelled && cancelled(cancel_user)) {
+            result = NUP_CANCELED;
+            break;
+        }
+        size_t chunk = (size - offset > 64 * 1024)
+            ? 64 * 1024 : (size_t)(size - offset);
+        result = sourceReadExact(file, path, offset, buf, chunk);
+        if (R_FAILED(result)) break;
+        sha256ContextUpdate(&ctx, buf, chunk);
+        offset += chunk;
+    }
+    if (R_SUCCEEDED(result)) {
+        sha256ContextGetHash(&ctx, out_sha256);
+        *out_has_digest = true;
+        if (size <= KAIHEN_BUILTIN_SUBSDK_MAX_SIZE && offset == size)
+            *out_is_kaihen_builtin =
+                is_kaihen_builtin_subsdk_nso(buf, (size_t)size);
+    }
+    free(buf);
+    fclose(file);
+    return result;
+}
+
+/* Scans an ExeFS root directory, stripping any subsdk0..subsdk9 matching
+   kaiHEN's /kaihen/subsdks* plugins or duplicating an earlier kept subsdk*,
+   and keeping remaining real subsdk* names contiguous. */
+static Result scan_exefs_directory(Plan *plan, const NupMount *view,
+                                   uint32_t package_index,
+                                   NupCancelCallback cancelled,
+                                   void *cancel_user, uint32_t *out_index) {
+    uint32_t dir_index = 0;
+    Result result = add_directory(plan, "exefs", &dir_index);
+    if (R_FAILED(result)) return result;
+
+    DIR *directory = opendir(view->exefs);
+    if (!directory) return io_error();
+
+    ExefsCandidate *candidates = NULL;
+    size_t candidate_count = 0;
+    size_t candidate_capacity = 0;
+
+    struct dirent *entry;
+    while ((entry = readdir(directory)) != NULL) {
+        if (cancelled && cancelled(cancel_user)) {
+            result = NUP_CANCELED;
+            break;
+        }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+            continue;
+        char *child_path = join_path(view->exefs, entry->d_name);
+        if (!child_path) {
+            result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+            break;
+        }
+        struct stat info;
+        if (stat(child_path, &info) != 0) {
+            free(child_path);
+            result = io_error();
+            break;
+        }
+        if (S_ISDIR(info.st_mode)) {
+            uint32_t child_index = 0;
+            result = scan_directory(plan, child_path, entry->d_name,
+                                    package_index, cancelled, cancel_user,
+                                    &child_index);
+            if (R_SUCCEEDED(result) &&
+                !add_child(&plan->dirs[dir_index], true, child_index,
+                           entry->d_name))
+                result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+            free(child_path);
+        } else if (S_ISREG(info.st_mode)) {
+            if (!grow_array((void **)&candidates, &candidate_capacity,
+                            candidate_count + 1, sizeof(*candidates))) {
+                free(child_path);
+                result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+                break;
+            }
+            ExefsCandidate *cand = &candidates[candidate_count++];
+            memset(cand, 0, sizeof(*cand));
+            cand->name = strdup(entry->d_name);
+            cand->path = child_path;
+            cand->size = (uint64_t)info.st_size;
+            if (!cand->name) {
+                result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+                break;
+            }
+            if (is_exefs_subsdk_name(cand->name)) {
+                result = hash_exefs_candidate(cand->path, cand->size,
+                                              cand->sha256, &cand->has_digest,
+                                              &cand->is_kaihen_builtin,
+                                              cancelled, cancel_user);
+            }
+        } else {
+            free(child_path);
+        }
+        if (R_FAILED(result)) break;
+    }
+    closedir(directory);
+
+    ExefsSubsdkEntry *filter_in = NULL;
+    ExefsSubsdkDecision *decisions = NULL;
+    if (R_SUCCEEDED(result) && candidate_count > 0) {
+        filter_in = calloc(candidate_count, sizeof(*filter_in));
+        decisions = calloc(candidate_count, sizeof(*decisions));
+        if (!filter_in || !decisions) {
+            result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        } else {
+            for (size_t i = 0; i < candidate_count; ++i) {
+                filter_in[i].name = candidates[i].name;
+                filter_in[i].size = candidates[i].size;
+                memcpy(filter_in[i].sha256, candidates[i].sha256,
+                       SUBSDK_HASH_SIZE);
+                filter_in[i].has_digest = candidates[i].has_digest;
+                filter_in[i].is_kaihen_builtin = candidates[i].is_kaihen_builtin;
+            }
+            filter_exefs_subsdks(filter_in, candidate_count,
+                                 view->exefs_subsdk_plugins, decisions);
+
+            for (size_t i = 0; i < candidate_count; ++i) {
+                if (decisions[i].action != EXEFS_SUBSDK_KEEP) {
+                    if (view->report_subsdk_skip) {
+                        const char *reason =
+                            decisions[i].action == EXEFS_SUBSDK_SKIP_KAIHEN_BUILTIN
+                                ? "kaihen-builtin"
+                                : decisions[i].action == EXEFS_SUBSDK_SKIP_KAIHEN
+                                    ? "kaihen-subsdk" : "duplicate";
+                        view->report_subsdk_skip(view->report_subsdk_skip_user,
+                                                 candidates[i].name,
+                                                 candidates[i].size, reason);
+                    }
+                    continue;
+                }
+                const char *out_name = decisions[i].output_name[0]
+                    ? decisions[i].output_name : candidates[i].name;
+                if (!grow_array((void **)&plan->files, &plan->file_capacity,
+                                plan->file_count + 1, sizeof(*plan->files))) {
+                    result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+                    break;
+                }
+                uint32_t file_index = (uint32_t)plan->file_count++;
+                plan->files[file_index] = (PlanFile){
+                    .name = strdup(out_name),
+                    .path = candidates[i].path,
+                    .size = candidates[i].size,
+                    .package_index = package_index,
+                };
+                candidates[i].path = NULL;
+                if (!plan->files[file_index].name ||
+                    !add_child(&plan->dirs[dir_index], false, file_index,
+                               out_name)) {
+                    result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+                    break;
+                }
+            }
+        }
+    }
+
+    free(filter_in);
+    free(decisions);
+    for (size_t i = 0; i < candidate_count; ++i) {
+        free(candidates[i].name);
+        free(candidates[i].path);
+    }
+    free(candidates);
+
+    if (R_SUCCEEDED(result) && plan->dirs[dir_index].child_count > 1)
+        qsort(plan->dirs[dir_index].children,
+              plan->dirs[dir_index].child_count,
+              sizeof(*plan->dirs[dir_index].children), child_compare);
+    if (R_SUCCEEDED(result)) *out_index = dir_index;
+    return result;
+}
+
+static bool sd_free_space(uint64_t *available) {
+#ifdef __SWITCH__
+    struct statvfs info;
+    if (statvfs("sdmc:/", &info) != 0 || !info.f_frsize ||
+        info.f_bavail > UINT64_MAX / info.f_frsize)
+        return false;
+    *available = (uint64_t)info.f_bavail * info.f_frsize;
+    return true;
+#else
+    (void)available;
+    return false;
+#endif
+}
+
+static bool is_fat32_resize_limit(uint64_t size, int resize_errno) {
+    if (size <= NUP_SPLIT_PART_SIZE) return false;
+    if (resize_errno == ENOSPC) return false;
+    uint64_t available = 0;
+    const bool space_known = sd_free_space(&available);
+    if (space_known && available < size) return false;
+    return resize_errno == EFBIG || (space_known && available >= size);
+}
+
+static Result merge_directory(Plan *plan, uint32_t dir_index, const char *path,
+                              uint32_t package_index,
+                              NupCancelCallback cancelled, void *cancel_user,
+                              uint64_t *merged_files, uint64_t *merged_bytes) {
+    DIR *directory = opendir(path);
+    if (!directory) return io_error();
+
+    /* Primary children[0..primary_count-1] are already lexicographically sorted
+       by scan_directory(), enabling O(log N) lookup without linear scans. */
+    const size_t primary_count = plan->dirs[dir_index].child_count;
+
+    Result result = 0;
+    struct dirent *entry;
+    while ((entry = readdir(directory)) != NULL) {
+        if (cancelled && cancelled(cancel_user)) {
+            result = NUP_CANCELED;
+            break;
+        }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        char *child_path = join_path(path, entry->d_name);
+        if (!child_path) {
+            result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+            break;
+        }
+        struct stat info;
+        if (stat(child_path, &info) != 0) {
+            free(child_path);
+            result = io_error();
+            break;
+        }
+
+        bool found = false;
+        bool existing_is_dir = false;
+        uint32_t existing_index = 0;
+        if (primary_count) {
+            const PlanChild *children = plan->dirs[dir_index].children;
+            size_t low = 0;
+            size_t high = primary_count;
+            while (low < high) {
+                size_t mid = low + (high - low) / 2;
+                int cmp = strcmp(children[mid].name, entry->d_name);
+                if (cmp == 0) {
+                    found = true;
+                    existing_is_dir = children[mid].directory;
+                    existing_index = children[mid].index;
+                    break;
+                }
+                if (cmp < 0) low = mid + 1;
+                else high = mid;
+            }
+        }
+
+        if (S_ISDIR(info.st_mode)) {
+            if (found) {
+                if (existing_is_dir) {
+                    result = merge_directory(
+                        plan, existing_index, child_path, package_index,
+                        cancelled, cancel_user, merged_files, merged_bytes);
+                }
+                free(child_path);
+            } else {
+                uint32_t child_index = 0;
+                result = add_directory(plan, entry->d_name, &child_index);
+                if (R_SUCCEEDED(result)) {
+                    result = merge_directory(
+                        plan, child_index, child_path, package_index,
+                        cancelled, cancel_user, merged_files, merged_bytes);
+                }
+                if (R_SUCCEEDED(result) &&
+                    !add_child(&plan->dirs[dir_index], true, child_index,
+                               entry->d_name)) {
+                    result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+                }
+                free(child_path);
+            }
+        } else if (S_ISREG(info.st_mode)) {
+            if (found) {
+                free(child_path);
+            } else {
+                if (!grow_array((void **)&plan->files, &plan->file_capacity,
+                                plan->file_count + 1, sizeof(*plan->files))) {
+                    free(child_path);
+                    result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+                    break;
+                }
+                uint32_t file_index = (uint32_t)plan->file_count++;
+                plan->files[file_index] = (PlanFile){
+                    .name = strdup(entry->d_name),
+                    .path = child_path,
+                    .size = (uint64_t)info.st_size,
+                    .package_index = package_index,
+                };
+                if (!plan->files[file_index].name ||
+                    !add_child(&plan->dirs[dir_index], false, file_index,
+                               entry->d_name)) {
+                    result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+                } else {
+                    if (merged_files) ++*merged_files;
+                    if (merged_bytes) *merged_bytes += (uint64_t)info.st_size;
+                }
+            }
+        } else {
+            free(child_path);
+        }
+        if (R_FAILED(result)) break;
+    }
+    closedir(directory);
+    if (R_SUCCEEDED(result) && plan->dirs[dir_index].child_count > 1)
+        qsort(plan->dirs[dir_index].children,
+              plan->dirs[dir_index].child_count,
+              sizeof(*plan->dirs[dir_index].children), child_compare);
+    return result;
+}
+
 static Result scan_external_exefs(Plan *plan, const NupMount *view,
                                   uint32_t package_index,
                                   uint32_t *out_index) {
@@ -538,7 +882,7 @@ static const struct {
     {"Portuguese", "pt"},            {"Russian", "ru"},
     {"Korean", "ko"},                {"TraditionalChinese", "zh-hant"},
     {"SimplifiedChinese", "zh-hans"}, {"BrazilianPortuguese", "pt-br"},
-    {"Thai", "th"},
+    {"Polish", "pl"},                {"Thai", "th"},
 };
 #define NUP_LANGUAGE_COUNT \
     (sizeof(g_nup_languages) / sizeof(g_nup_languages[0]))
@@ -631,10 +975,12 @@ static Result scan_sources(Plan *plan, const NupInput *inputs,
         result = mount(&plan->inputs[i], &view, mount_user);
         if (R_SUCCEEDED(result) && view.version_set)
             package->version = view.version;
+        if (R_SUCCEEDED(result) && view.title_id_set)
+            package->title_id = view.title_id;
         if (R_SUCCEEDED(result) && view.exefs[0]) {
-            result = scan_directory(plan, view.exefs, "exefs", (uint32_t)i,
-                                    cancelled, cancel_user,
-                                    &package->exefs_dir);
+            result = scan_exefs_directory(plan, &view, (uint32_t)i,
+                                          cancelled, cancel_user,
+                                          &package->exefs_dir);
             if (R_SUCCEEDED(result) &&
                 !add_child(&plan->dirs[root], true, package->exefs_dir,
                            "exefs"))
@@ -657,13 +1003,35 @@ static Result scan_sources(Plan *plan, const NupInput *inputs,
                            "romfs"))
                 result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
         }
+        if (R_SUCCEEDED(result) && view.fallback_romfs[0]) {
+            uint64_t merged_files = 0;
+            uint64_t merged_bytes = 0;
+            if (package->romfs_dir == NUP_NO_DIR) {
+                result = add_directory(plan, "romfs", &package->romfs_dir);
+                if (R_SUCCEEDED(result) &&
+                    !add_child(&plan->dirs[root], true, package->romfs_dir,
+                               "romfs"))
+                    result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+            }
+            if (R_SUCCEEDED(result)) {
+                result = merge_directory(
+                    plan, package->romfs_dir, view.fallback_romfs, (uint32_t)i,
+                    cancelled, cancel_user, &merged_files, &merged_bytes);
+            }
+            if (R_SUCCEEDED(result) && view.report_fallback_merge) {
+                view.report_fallback_merge(
+                    view.report_fallback_merge_user, merged_files,
+                    merged_bytes);
+            }
+        }
         if (R_SUCCEEDED(result))
             result = build_package_meta(package, &view);
         if (R_SUCCEEDED(result))
             result = copy_control_files(package, &view);
         unmount(mount_user);
         if (R_FAILED(result)) return result;
-        if (!view.exefs[0] && !view.exefs_file_count && !view.romfs[0])
+        if (!view.exefs[0] && !view.exefs_file_count && !view.romfs[0] &&
+            !view.fallback_romfs[0])
             return MAKERESULT(Module_Libnx, LibnxError_NotFound);
         package->file_count = (uint32_t)plan->file_count - package->first_file;
         if (plan->dirs[root].child_count > 1)
@@ -918,18 +1286,287 @@ static Result build_tree(NupArchive *archive) {
     return 0;
 }
 
-static Result write_zeros(FILE *output, uint64_t count) {
+/* Output writer supporting single-file (.nup) and FAT32 split (.nup.00, .01,
+   ...) output using a single open FILE handle at a time. */
+#define NUP_OUT_PATH_MAX 720
+#define NUP_OUT_BUF_SIZE (1024 * 1024)
+#define NUP_OUT_BUF_FALLBACK (256 * 1024)
+
+typedef struct {
+    char base_path[NUP_OUT_PATH_MAX - 8];
+    bool split;
+    uint64_t part_size;
+    FILE *fp;
+    void *buf;
+    size_t buf_size;
+    int part_index;
+    int created_parts;
+    uint64_t part_pos;
+    bool wrote_any_data;
+    NupWriteInfo *info;
+} NupOut;
+
+static uint64_t nup_split_part_count(uint64_t total_size, uint64_t part_size) {
+    if (!total_size || !part_size) return 1;
+    return ((total_size - 1) / part_size) + 1;
+}
+
+static bool format_split_path(const char *base_path, int part_index,
+                              char *out, size_t out_size) {
+    if (part_index < 0 || part_index >= NUP_SPLIT_MAX_PARTS) return false;
+    int n = snprintf(out, out_size, "%s.%02d", base_path, part_index);
+    return n > 0 && (size_t)n < out_size;
+}
+
+static void remove_stale_split_parts(const char *base_path) {
+    for (int i = 0; i < NUP_SPLIT_MAX_PARTS; ++i) {
+        char path[NUP_OUT_PATH_MAX];
+        if (!format_split_path(base_path, i, path, sizeof(path))) break;
+        unlink(path);
+    }
+}
+
+static void nup_out_attach_buffer(NupOut *out, FILE *fp) {
+    if (!out->buf) {
+        out->buf = malloc(NUP_OUT_BUF_SIZE);
+        out->buf_size = out->buf ? NUP_OUT_BUF_SIZE : 0;
+        if (!out->buf) {
+            out->buf = malloc(NUP_OUT_BUF_FALLBACK);
+            out->buf_size = out->buf ? NUP_OUT_BUF_FALLBACK : 0;
+        }
+    }
+    if (out->buf && out->buf_size &&
+        setvbuf(fp, out->buf, _IOFBF, out->buf_size) != 0) {
+        free(out->buf);
+        out->buf = NULL;
+        out->buf_size = 0;
+    }
+}
+
+static Result nup_out_close_active(NupOut *out) {
+    if (!out->fp) return 0;
+    FILE *fp = out->fp;
+    out->fp = NULL;
+    return fclose(fp) == 0 ? 0 : io_error();
+}
+
+static Result nup_out_open_part(NupOut *out, int part_index) {
+    if (out->fp && out->part_index == part_index) return 0;
+    if (!out->split && part_index != 0) return io_error();
+    if (part_index < 0 || part_index >= NUP_SPLIT_MAX_PARTS)
+        return out->split ? NUP_FAT32_LIMIT : io_error();
+    if (part_index > out->created_parts) return io_error();
+
+    Result close_res = nup_out_close_active(out);
+    if (R_FAILED(close_res)) return close_res;
+
+    char path[NUP_OUT_PATH_MAX];
+    if (out->split) {
+        if (!format_split_path(out->base_path, part_index,
+                               path, sizeof(path)))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    } else {
+        int n = snprintf(path, sizeof(path), "%s", out->base_path);
+        if (n <= 0 || (size_t)n >= sizeof(path))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+
+    const bool existing = part_index < out->created_parts;
+    FILE *fp = fopen(path, existing ? "rb+" : "wb+");
+    if (!fp) return io_error();
+
+    nup_out_attach_buffer(out, fp);
+    out->fp = fp;
+    out->part_index = part_index;
+    out->part_pos = 0;
+    if (!existing) out->created_parts = part_index + 1;
+    if (out->info) {
+        out->info->active_part = (uint32_t)part_index;
+        out->info->part_count = (uint32_t)out->created_parts;
+    }
+    return 0;
+}
+
+static Result nup_out_open(NupOut *out, const char *output_path,
+                           uint64_t total_size, NupWriteInfo *info) {
+    memset(out, 0, sizeof(*out));
+    out->info = info;
+    int n = snprintf(out->base_path, sizeof(out->base_path), "%s", output_path);
+    if (n <= 0 || (size_t)n >= sizeof(out->base_path))
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+
+    /* Remove split parts left behind by an earlier dump of this path so
+       free-space checks see the reclaimed space and re-dumps never mix
+       single-file and split outputs. */
+    remove_stale_split_parts(out->base_path);
+
+    /* Try single-file output first so <= 4 GiB and exFAT stay single-file. */
+    out->split = false;
+    out->part_size = UINT64_MAX;
+    if (info) {
+        info->split = false;
+        info->part_count = 0;
+        info->active_part = 0;
+        info->total_parts = 1;
+        info->cleaned_up = false;
+    }
+    Result result = nup_out_open_part(out, 0);
+    if (R_FAILED(result)) return result;
+
+    if (total_size > (uint64_t)INT64_MAX) return io_error();
+    errno = 0;
+    if (ftruncate(fileno(out->fp), (off_t)total_size) == 0)
+        return 0;
+
+    const int resize_errno = errno;
+    const bool use_split = is_fat32_resize_limit(total_size, resize_errno);
+
+    /* Remove the 0-byte single-file attempt before failing or splitting. */
+    nup_out_close_active(out);
+    unlink(out->base_path);
+    out->created_parts = 0;
+    if (info) info->part_count = 0;
+
+    if (!use_split) return io_error();
+
+    uint64_t expected_parts =
+        nup_split_part_count(total_size, NUP_SPLIT_PART_SIZE);
+    if (expected_parts > NUP_SPLIT_MAX_PARTS)
+        return NUP_FAT32_LIMIT;
+
+    out->split = true;
+    out->part_size = NUP_SPLIT_PART_SIZE;
+    if (info) {
+        info->split = true;
+        info->total_parts = (uint32_t)expected_parts;
+    }
+    return nup_out_open_part(out, 0);
+}
+
+static Result nup_out_write(NupOut *out, const void *data, size_t size) {
+    const uint8_t *src = data;
+    size_t remaining = size;
+    while (remaining > 0) {
+        if (out->split && out->part_pos >= out->part_size) {
+            Result res = nup_out_open_part(out, out->part_index + 1);
+            if (R_FAILED(res)) return res;
+        } else if (!out->fp) {
+            Result res = nup_out_open_part(out, out->part_index);
+            if (R_FAILED(res)) return res;
+        }
+
+        size_t chunk = remaining;
+        if (out->split) {
+            uint64_t avail = out->part_size - out->part_pos;
+            if ((uint64_t)chunk > avail) chunk = (size_t)avail;
+        }
+        if (fwrite(src, 1, chunk, out->fp) != chunk) return io_error();
+        out->part_pos += chunk;
+        src += chunk;
+        remaining -= chunk;
+    }
+    return 0;
+}
+
+static Result nup_out_seek(NupOut *out, uint64_t offset) {
+    if (!out->split) {
+        if (offset > (uint64_t)INT64_MAX) return io_error();
+        Result res = nup_out_open_part(out, 0);
+        if (R_FAILED(res)) return res;
+        if (out->part_pos != offset) {
+            if (fseeko(out->fp, (off_t)offset, SEEK_SET) != 0)
+                return io_error();
+            out->part_pos = offset;
+        }
+        return 0;
+    }
+
+    uint64_t part_u64 = offset / out->part_size;
+    uint64_t pos = offset % out->part_size;
+    if (part_u64 >= (uint64_t)NUP_SPLIT_MAX_PARTS || pos > (uint64_t)INT64_MAX)
+        return io_error();
+    int target_part = (int)part_u64;
+
+    if (target_part > out->created_parts ||
+        (target_part == out->created_parts && pos != 0))
+        return io_error();
+
+    if (target_part == out->created_parts) {
+        /* Exact boundary into a not-yet-created next part: close the full
+           previous part and defer creating the new part until bytes are
+           actually written. */
+        Result res = nup_out_close_active(out);
+        if (R_FAILED(res)) return res;
+        out->part_index = target_part;
+        out->part_pos = 0;
+        return 0;
+    }
+
+    Result res = nup_out_open_part(out, target_part);
+    if (R_FAILED(res)) return res;
+    if (out->part_pos != pos) {
+        if (fseeko(out->fp, (off_t)pos, SEEK_SET) != 0)
+            return io_error();
+        out->part_pos = pos;
+    }
+    return 0;
+}
+
+static Result nup_out_close(NupOut *out, Result current_result) {
+    Result res = current_result;
+    if (out->fp) {
+        if (R_FAILED(res) && !out->split && out->wrote_any_data) {
+            off_t partial_size = ftello(out->fp);
+            fflush(out->fp);
+            if (partial_size >= 0) ftruncate(fileno(out->fp), partial_size);
+        }
+        if (fclose(out->fp) != 0 && R_SUCCEEDED(res))
+            res = io_error();
+        out->fp = NULL;
+    }
+    free(out->buf);
+    out->buf = NULL;
+    out->buf_size = 0;
+
+    if (R_FAILED(res)) {
+        if (out->split) {
+            for (int i = 0; i < out->created_parts; ++i) {
+                char path[NUP_OUT_PATH_MAX];
+                if (format_split_path(out->base_path, i, path, sizeof(path)))
+                    unlink(path);
+            }
+            out->created_parts = 0;
+            if (out->info) {
+                out->info->part_count = 0;
+                out->info->cleaned_up = true;
+            }
+        } else if (!out->wrote_any_data) {
+            if (out->created_parts > 0) {
+                unlink(out->base_path);
+                out->created_parts = 0;
+            }
+            if (out->info) {
+                out->info->part_count = 0;
+                out->info->cleaned_up = true;
+            }
+        }
+    }
+    return res;
+}
+
+static Result write_zeros(NupOut *output, uint64_t count) {
     static const uint8_t zeros[256] = {0};
     while (count) {
         size_t chunk = count > sizeof(zeros) ? sizeof(zeros) : (size_t)count;
-        if (fwrite(zeros, 1, chunk, output) != chunk) return io_error();
+        Result res = nup_out_write(output, zeros, chunk);
+        if (R_FAILED(res)) return res;
         count -= chunk;
     }
     return 0;
 }
 
 static Result read_and_hash_file(PlanFile *file, const NupMount *view,
-                                 FILE *output, void *buffer,
+                                 NupOut *output, void *buffer,
                                  size_t buffer_size,
                                  NupCancelCallback cancelled, void *user,
                                  uint64_t *byte_count) {
@@ -959,9 +1596,12 @@ static Result read_and_hash_file(PlanFile *file, const NupMount *view,
                 input, file->path, file->size - remaining, buffer, wanted);
             if (R_SUCCEEDED(read_result)) got = wanted;
         }
-        if (R_FAILED(read_result) || got != wanted ||
-            (output && fwrite(buffer, 1, got, output) != got)) {
-            result = R_FAILED(read_result) ? read_result : io_error();
+        Result write_result = 0;
+        if (R_SUCCEEDED(read_result) && got == wanted && output)
+            write_result = nup_out_write(output, buffer, got);
+        if (R_FAILED(read_result) || got != wanted || R_FAILED(write_result)) {
+            result = R_FAILED(read_result) ? read_result
+                : R_FAILED(write_result) ? write_result : io_error();
             break;
         }
         sha256ContextUpdate(&hash, buffer, got);
@@ -977,7 +1617,7 @@ static Result read_and_hash_file(PlanFile *file, const NupMount *view,
     return result;
 }
 
-static Result process_files(Plan *plan, FILE *output,
+static Result process_files(Plan *plan, NupOut *output,
                             NupMountCallback mount,
                             NupUnmountCallback unmount, void *mount_user,
                             void *buffer, size_t buffer_size,
@@ -1139,63 +1779,49 @@ Result nupCreateDirect(const char *output_path, const NupInput *inputs,
                        void *copy_buffer, size_t buffer_size,
                        NupCancelCallback cancelled, void *cancel_user,
                        uint64_t *total_bytes, uint64_t *written_bytes,
-                       uint64_t *packed_files) {
+                       uint64_t *packed_files, NupWriteInfo *write_info) {
     if (!output_path || !inputs || !input_count || !mount || !unmount ||
         !copy_buffer || !buffer_size)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     if (total_bytes) *total_bytes = 0;
     if (written_bytes) *written_bytes = 0;
     if (packed_files) *packed_files = 0;
+    if (write_info) memset(write_info, 0, sizeof(*write_info));
 
     Plan plan = {0};
     Result result = scan_sources(&plan, inputs, input_count, mount, unmount,
                                  mount_user, cancelled, cancel_user);
     if (R_SUCCEEDED(result) && total_bytes)
         *total_bytes = plan_content_size(&plan);
-    FILE *output = NULL;
-    void *output_buffer = NULL;
-    if (R_SUCCEEDED(result)) {
-        output = fopen(output_path, "wb+");
-        if (!output) result = io_error();
-    }
-    if (output) {
-        output_buffer = malloc(1024 * 1024);
-        if (output_buffer &&
-            setvbuf(output, output_buffer, _IOFBF, 1024 * 1024) != 0) {
-            free(output_buffer);
-            output_buffer = NULL;
-        }
-    }
-    if (R_SUCCEEDED(result) &&
-        ftruncate(fileno(output), (off_t)plan.file_size) != 0)
-        result = io_error();
-    if (R_SUCCEEDED(result)) result = write_zeros(output, plan.blob_offset);
+
+    NupOut output = {0};
+    output.info = write_info;
     if (R_SUCCEEDED(result))
-        result = process_files(&plan, output, mount, unmount, mount_user,
+        result = nup_out_open(&output, output_path, plan.file_size, write_info);
+    if (R_SUCCEEDED(result)) {
+        result = write_zeros(&output, plan.blob_offset);
+        if (R_SUCCEEDED(result)) output.wrote_any_data = true;
+    }
+    if (R_SUCCEEDED(result))
+        result = process_files(&plan, &output, mount, unmount, mount_user,
                                copy_buffer, buffer_size, cancelled, cancel_user,
                                written_bytes, packed_files);
     for (size_t i = 0; R_SUCCEEDED(result) && i < plan.package_count; ++i) {
         const PlanPackage *package = &plan.packages[i];
         if (!package->meta_size) continue;
-        if (fseeko(output, (off_t)package->meta_offset, SEEK_SET) != 0 ||
-            fwrite(package->meta, 1, package->meta_size, output) !=
-                package->meta_size)
-            result = io_error();
+        result = nup_out_seek(&output, package->meta_offset);
+        if (R_SUCCEEDED(result))
+            result = nup_out_write(&output, package->meta, package->meta_size);
     }
     uint8_t *prefix = NULL;
     if (R_SUCCEEDED(result)) result = build_prefix(&plan, &prefix);
-    if (R_SUCCEEDED(result) &&
-        (fseeko(output, 0, SEEK_SET) != 0 ||
-         fwrite(prefix, 1, (size_t)plan.blob_offset, output) != plan.blob_offset))
-        result = io_error();
-    free(prefix);
-    if (output && R_FAILED(result)) {
-        off_t partial_size = ftello(output);
-        fflush(output);
-        if (partial_size >= 0) ftruncate(fileno(output), partial_size);
+    if (R_SUCCEEDED(result)) {
+        result = nup_out_seek(&output, 0);
+        if (R_SUCCEEDED(result))
+            result = nup_out_write(&output, prefix, (size_t)plan.blob_offset);
     }
-    if (output && fclose(output) != 0 && R_SUCCEEDED(result)) result = io_error();
-    free(output_buffer);
+    free(prefix);
+    result = nup_out_close(&output, result);
     free_plan(&plan);
     return result;
 }

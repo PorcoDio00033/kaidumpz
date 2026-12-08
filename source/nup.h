@@ -6,6 +6,8 @@
 
 #include <switch.h>
 
+#include "program_select.h"
+
 enum {
     NUP_KIND_BASE = 0,
     NUP_KIND_UPDATE = 1,
@@ -47,6 +49,8 @@ typedef struct {
     uint8_t flags;
     uint8_t layout;
     uint8_t program_index;
+    bool has_fallback_romfs;
+    uint8_t fallback_romfs_program_index;
     char folder[40];
 } NupInput;
 
@@ -68,9 +72,25 @@ typedef struct {
 typedef Result (*NupReadCallback)(void *source, uint64_t offset, void *buffer,
                                   size_t size, size_t *bytes_read);
 
+typedef void (*NupMergeReportCallback)(void *user, uint64_t merged_files,
+                                       uint64_t merged_bytes);
+typedef void (*NupSubsdkSkipCallback)(void *user, const char *name,
+                                      uint64_t size, const char *reason);
+
 typedef struct {
     char exefs[256];
     char romfs[256];
+    /* Optional secondary RomFS root (e.g. Switch 2 Edition program0) whose
+       non-overlapping files are merged under romfs/ while romfs[] wins on
+       path collisions. */
+    char fallback_romfs[256];
+    NupMergeReportCallback report_fallback_merge;
+    void *report_fallback_merge_user;
+    /* Optional kaiHEN /kaihen/subsdks* digest set used to strip injected
+       plugins and duplicate subsdk0..subsdk9 entries from ExeFS. */
+    const KaihenSubsdkSet *exefs_subsdk_plugins;
+    NupSubsdkSkipCallback report_subsdk_skip;
+    void *report_subsdk_skip_user;
     const NupExternalFile *exefs_files;
     size_t exefs_file_count;
     NupReadCallback read_exefs;
@@ -80,11 +100,14 @@ typedef struct {
        type. The NPDM, build ID and provenance TLVs are added by nup. */
     const void *meta;
     size_t meta_size;
-    /* Set when the mounted content is not the version the input asked for:
-       the base game because its update could not be opened, or a DLC with
-       its update merged. */
+    /* Set when the mounted content is not the version or title ID the input
+       asked for: the base game because its update could not be opened (such as
+       a Switch 1 base under an unreadable index-0 Switch 2 update), or a DLC
+       with its update merged. */
     uint32_t version;
     bool version_set;
+    uint64_t title_id;
+    bool title_id_set;
     /* Optional files for tree output, placed next to exefs/ and romfs/.
        nup copies them; NUP output ignores them. */
     const NupControlFile *control_files;
@@ -104,13 +127,27 @@ typedef struct {
     bool directory;
 } NupTreeEntry;
 
+/* Standard Switch / FAT32 split-part size: 4 GiB - 64 KiB (0xFFFF0000),
+   producing <output>.nup.00, <output>.nup.01, ... when a NUP exceeds FAT32's
+   single-file limit. */
+#define NUP_SPLIT_PART_SIZE ((uint64_t)0xFFFF0000ULL)
+#define NUP_SPLIT_MAX_PARTS 100
+
+typedef struct {
+    bool split;
+    uint32_t part_count;
+    uint32_t active_part;
+    uint32_t total_parts;
+    bool cleaned_up;
+} NupWriteInfo;
+
 Result nupCreateDirect(const char *output_path, const NupInput *inputs,
                        size_t input_count, NupMountCallback mount,
                        NupUnmountCallback unmount, void *mount_user,
                        void *copy_buffer, size_t buffer_size,
                        NupCancelCallback cancelled, void *cancel_user,
                        uint64_t *total_bytes, uint64_t *written_bytes,
-                       uint64_t *packed_files);
+                       uint64_t *packed_files, NupWriteInfo *write_info);
 
 Result nupPrepareVirtual(NupArchive **out_archive, const NupInput *inputs,
                          size_t input_count, NupMountCallback mount,

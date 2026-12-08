@@ -4,16 +4,73 @@
 
 /* Virtual archive sources ------------------------------------------------ */
 
+typedef enum {
+    MOUNT_PIN_UNDECIDED = 0,
+    MOUNT_PIN_PATCHED,
+    MOUNT_PIN_BASE_ONLY,
+    MOUNT_PIN_ABSENT,
+} MountVersionPin;
+
+typedef struct {
+    u32 source_id;
+    u8 program_index;
+    MountVersionPin primary_mode;
+    MountVersionPin fallback_mode;
+} MountPinEntry;
+
 typedef struct {
     bool exefs_active;
     bool exefs_fsldr_active;
     bool romfs_active;
     bool romfs_device;
     bool romfs_combined_name;
+    bool fallback_romfs_active;
+    bool fallback_romfs_device;
+    MountPinEntry pins[MAX_META_STATUS];
+    size_t pin_count;
 } NupMountContext;
+
+static MountPinEntry *find_or_add_mount_pin(NupMountContext *context,
+                                            u32 source_id,
+                                            u8 program_index) {
+    for (size_t i = 0; i < context->pin_count; ++i) {
+        if (context->pins[i].source_id == source_id &&
+            context->pins[i].program_index == program_index)
+            return &context->pins[i];
+    }
+    if (context->pin_count >= MAX_META_STATUS) return NULL;
+    MountPinEntry *entry = &context->pins[context->pin_count++];
+    memset(entry, 0, sizeof(*entry));
+    entry->source_id = source_id;
+    entry->program_index = program_index;
+    return entry;
+}
+
+static void log_nup_fallback_merge(void *user, uint64_t merged_files,
+                                   uint64_t merged_bytes) {
+    const NupInput *input = user;
+    log_line("nup-fallback-romfs-merged id=%016llX program=%u fallback=%u files=%llu bytes=%llu",
+             (unsigned long long)input->title_id, input->program_index,
+             input->fallback_romfs_program_index,
+             (unsigned long long)merged_files,
+             (unsigned long long)merged_bytes);
+}
+
+static void log_nup_subsdk_skip(void *user, const char *name, uint64_t size,
+                                const char *reason) {
+    (void)user;
+    log_line("exefs-skip-injected-subsdk name=%s size=%llu reason=%s",
+             name ? name : "?", (unsigned long long)size,
+             reason ? reason : "unknown");
+}
 
 static void unmount_nup_source(void *user) {
     NupMountContext *context = user;
+    if (context->fallback_romfs_active) {
+        unmount_fallback_program_romfs("kdrom0", context->fallback_romfs_device);
+        context->fallback_romfs_active = false;
+        context->fallback_romfs_device = false;
+    }
     if (context->exefs_active) {
         fsdevUnmountDevice("kdnexe");
         context->exefs_active = false;
@@ -66,17 +123,36 @@ static Result mount_nup_exefs_status(
 }
 
 static Result mount_nup_combined_exefs(
-    const ContentChoice *choice, NupMountContext *context,
-    bool *exefs_base_only) {
+    const ContentChoice *choice, u8 program_index, bool force_base_only,
+    bool allow_base_fallback, NupMountContext *context,
+    bool *exefs_base_only, bool *patch_omits_program) {
     *exefs_base_only = false;
+    if (patch_omits_program) *patch_omits_program = false;
     Application *app = &g.applications[g.selected];
     s32 index = choice->update_index >= 0
         ? choice->update_index : choice->meta_index;
     const NsApplicationContentMetaStatus *original =
         index != choice->meta_index ? &g.meta[choice->meta_index] : NULL;
+    if (original && program_index != PROGRAM_INDEX_AUTO &&
+        !status_has_program_index(&g.meta[index], program_index)) {
+        /* Patch CNMT does not override this program index (e.g. Switch 2
+           Edition Patch carrying only program1 while program0 stays on base). */
+        if (patch_omits_program) *patch_omits_program = true;
+        return mount_nup_exefs_status(
+            original, NULL, app->record.application_id, context);
+    }
+    if (force_base_only && original) {
+        Result result = mount_nup_exefs_status(
+            original, NULL, app->record.application_id, context);
+        if (R_SUCCEEDED(result)) {
+            g.exefs_base_only = true;
+            *exefs_base_only = true;
+        }
+        return result;
+    }
     Result result = mount_nup_exefs_status(
         &g.meta[index], original, app->record.application_id, context);
-    if (R_FAILED(result) && original &&
+    if (R_FAILED(result) && original && allow_base_fallback &&
         !(R_MODULE(result) == Module_Libnx &&
           R_DESCRIPTION(result) == LibnxError_TooManyDevOpTabs)) {
         log_line("exefs-warning base-only: the update ExeFS could not be opened (0x%08x); using the base ExeFS",
@@ -121,8 +197,8 @@ static Result mount_nup_romfs_status(
                 return 0;
             }
             /* Every mount of this source must give the same content (see
-               open_patched_addon_storage), so do not switch versions. */
-            fsStorageClose(&storage);
+               open_patched_addon_storage), so do not switch versions.
+               romfsMountFromStorage closes storage on mount failure. */
             return mount_result;
         }
         if (R_VALUE(result) !=
@@ -155,7 +231,7 @@ static Result mount_nup_romfs_status(
             context->romfs_device = true;
             return 0;
         }
-        fsStorageClose(&storage);
+        /* romfsMountFromStorage closes storage on mount failure. */
         result = mount_result;
     }
 
@@ -182,10 +258,11 @@ static Result mount_nup_romfs_status(
 
 /* Application metadata, built once per export and program: NUP meta TLVs,
    and the control.nacp / icon files of extracted and TAR output. The "full"
-   variant (with NACP and display version) describes the game as exported;
-   a base exported without its installed update gets the other, so a 1.0.0
-   dump never carries the update's version. Switch 2 Editions have a control
-   per program, hence one cache per program index. */
+   variant (1) reads the active Control NCA (Patch when present) and emits
+   display version; the base-only variant (0) reads the base Application
+   Control NCA and still emits NUP_TLV_NACP while omitting display version so
+   a base dump keeps its real NACP without claiming the update's version.
+   Switch 2 Editions have a control per program, hence one cache per index. */
 #define META_PROGRAMS 8
 static uint8_t *g_nup_meta[2][META_PROGRAMS];
 static size_t g_nup_meta_size[2][META_PROGRAMS];
@@ -217,7 +294,13 @@ static bool select_app_meta(const ContentChoice *choice, bool base_only,
         return false;
     if (program_index == PROGRAM_INDEX_AUTO) program_index = 0;
     if (program_index >= META_PROGRAMS) return false;
-    const int full = !find_program_status(NcmContentMetaType_Patch) ||
+    const NsApplicationContentMetaStatus *base_status =
+        find_program_status(NcmContentMetaType_Application);
+    const NsApplicationContentMetaStatus *patch_status =
+        find_program_status(NcmContentMetaType_Patch);
+    const bool patch_active =
+        patch_is_active_over_base(base_status, patch_status);
+    const int full = !patch_active ||
                      (choice->kind == CONTENT_GAME && !base_only);
     if (!g_nup_meta_built[full][program_index]) {
         g_nup_meta_built[full][program_index] = true;
@@ -234,12 +317,9 @@ static bool select_app_meta(const ContentChoice *choice, bool base_only,
 
 static void attach_nup_meta(const NupInput *input, const ContentChoice *choice,
                             bool base_only, NupMount *mount) {
-    /* A NUP carries one game: extra programs are not packed (see
-       build_nup_inputs). Extracted and TAR output get the files of each
-       program's own control instead of meta TLVs. */
-    if (g.output_format == OUTPUT_NUP &&
-        input->program_index != PROGRAM_INDEX_AUTO && input->program_index)
-        return;
+    /* A NUP carries one base program (program 0 or Switch 2 program 1): attach
+       the chosen program's own control metadata TLVs. Extracted and TAR output
+       get the files of each program's own control instead of meta TLVs. */
     AppMeta app = {0};
     if (!select_app_meta(choice, base_only, input->program_index, &app))
         return;
@@ -291,40 +371,84 @@ static void write_tree_memory_files(const char *root, NupArchive *tree) {
              written, failed);
 }
 
+static u64 resolve_base_program_title_id(
+    const NsApplicationContentMetaStatus *base_status, u8 program_index) {
+    GameProgramList base_programs = {0};
+    load_status_programs(base_status, &base_programs);
+    if (program_index != PROGRAM_INDEX_AUTO) {
+        for (int i = 0; i < base_programs.count; ++i) {
+            if (base_programs.indices[i] == program_index &&
+                base_programs.runtime_ids[i])
+                return base_programs.runtime_ids[i];
+        }
+    }
+    for (int i = 0; i < base_programs.count; ++i) {
+        if (base_programs.indices[i] == 0 && base_programs.runtime_ids[i])
+            return base_programs.runtime_ids[i];
+    }
+    if (base_programs.count > 0 && base_programs.runtime_ids[0])
+        return base_programs.runtime_ids[0];
+    return base_status->application_id;
+}
+
+/* Set when the failing choice is the standalone game-card Base game. */
+static bool g_failed_choice_is_base;
+
 static Result mount_nup_source(const NupInput *input, NupMount *mount,
                                void *user) {
     NupMountContext *context = user;
     unmount_nup_source(context);
     if (input->source_id >= (u32)g.choice_count)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    MountPinEntry *pin = find_or_add_mount_pin(
+        context, input->source_id, input->program_index);
+    if (!pin) return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     ContentChoice *choice = &g.choices[input->source_id];
     NsApplicationContentMetaStatus *status = &g.meta[choice->meta_index];
     Result result = 0;
     bool base_only = false;
 
     if (choice->kind == CONTENT_GAME) {
+        const bool pinned_base = pin->primary_mode == MOUNT_PIN_BASE_ONLY;
+        const bool pinned_patched = pin->primary_mode == MOUNT_PIN_PATCHED;
         set_program_index_override(
             input->program_index == PROGRAM_INDEX_AUTO
                 ? -1 : input->program_index);
         bool exefs_base_only = false;
-        result = mount_nup_combined_exefs(choice, context, &exefs_base_only);
+        bool patch_omits_program = false;
+        result = mount_nup_combined_exefs(choice, input->program_index,
+                                          pinned_base, !pinned_patched,
+                                          context, &exefs_base_only,
+                                          &patch_omits_program);
+        if (R_FAILED(result) && pinned_patched) {
+            log_line("nup-primary-exefs-remount-failed choice=%u program=%u result=0x%08x",
+                     input->source_id, input->program_index, result);
+        }
         if (R_SUCCEEDED(result)) {
             const bool was_base_only = g.romfs_base_only;
             g.romfs_base_only = false;
             bool romfs_device = false;
             const u64 application_id =
                 g.applications[g.selected].record.application_id;
-            if (exefs_base_only) {
-                /* The update's RomFS would not match the base ExeFS. */
-                log_line("romfs-warning base-only: the update ExeFS is unavailable; using the base RomFS to match");
+            if (patch_omits_program) {
                 result = mount_base_title_romfs(application_id,
                                                 &romfs_device);
-                g.romfs_base_only = true;
+                base_only = true;
+            } else if (exefs_base_only || pinned_base) {
+                if (exefs_base_only && !pinned_base) {
+                    /* The update's RomFS would not match the base ExeFS. */
+                    log_line("romfs-warning base-only: the update ExeFS is unavailable; using the base RomFS to match");
+                }
+                result = mount_base_title_romfs(application_id,
+                                                &romfs_device);
+                if (choice->update_index >= 0) g.romfs_base_only = true;
                 base_only = true;
             } else {
                 result = mount_title_romfs(application_id, &romfs_device);
             }
-            const bool romfs_base_only = g.romfs_base_only;
+            const bool romfs_base_only =
+                !patch_omits_program && choice->update_index >= 0 &&
+                g.romfs_base_only;
             g.romfs_base_only = was_base_only || romfs_base_only;
             if (R_SUCCEEDED(result)) {
                 context->romfs_active = true;
@@ -333,68 +457,192 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
                 snprintf(mount->romfs, sizeof(mount->romfs), "kdrom:/");
             }
             if (R_SUCCEEDED(result) && romfs_base_only && !exefs_base_only &&
-                choice->update_index >= 0) {
-                /* Base RomFS with the update's ExeFS would be a mismatched
-                   game, so export the base version consistently. */
-                log_line("exefs-warning base-only: the update RomFS is unavailable; using the base ExeFS to match");
-                unmount_nup_exefs(context);
-                result = mount_nup_exefs_status(
-                    &g.meta[choice->meta_index], NULL,
-                    g.applications[g.selected].record.application_id,
-                    context);
-                if (R_SUCCEEDED(result)) g.exefs_base_only = true;
-                base_only = true;
+                !pinned_base && choice->update_index >= 0) {
+                if (pinned_patched) {
+                    log_line("nup-primary-romfs-version-drift choice=%u program=%u: pinned patched but mount degraded to base-only",
+                             input->source_id, input->program_index);
+                    result = MAKERESULT(Module_Libnx, LibnxError_IoError);
+                } else {
+                    /* Base RomFS with the update's ExeFS would be a mismatched
+                       game, so export the base version consistently. */
+                    log_line("exefs-warning base-only: the update RomFS is unavailable; using the base ExeFS to match");
+                    unmount_nup_exefs(context);
+                    result = mount_nup_exefs_status(
+                        &g.meta[choice->meta_index], NULL,
+                        g.applications[g.selected].record.application_id,
+                        context);
+                    if (R_SUCCEEDED(result)) g.exefs_base_only = true;
+                    base_only = true;
+                }
             }
         }
         set_program_index_override(-1);
+        if (R_SUCCEEDED(result) && pin->primary_mode == MOUNT_PIN_UNDECIDED) {
+            pin->primary_mode = (base_only || choice->update_index < 0)
+                ? MOUNT_PIN_BASE_ONLY : MOUNT_PIN_PATCHED;
+        }
     } else {
-        if (choice->kind == CONTENT_BASE) {
+        const bool is_base = choice->kind == CONTENT_BASE;
+        const bool base_extra_program =
+            is_base && input->program_index != PROGRAM_INDEX_AUTO &&
+            input->program_index > 0;
+        if (is_base) {
+            set_program_index_override(
+                input->program_index == PROGRAM_INDEX_AUTO
+                    ? -1 : input->program_index);
             result = mount_nup_exefs_status(
                 status, NULL,
                 g.applications[g.selected].record.application_id, context);
         }
         const NsApplicationContentMetaStatus *merged_update = NULL;
-        if (R_SUCCEEDED(result))
-            result = mount_nup_romfs_status(status, context, &merged_update);
-        if (R_SUCCEEDED(result))
-            snprintf(mount->romfs, sizeof(mount->romfs), "kdnrom:/");
+        if (R_SUCCEEDED(result)) {
+            if (base_extra_program) {
+                bool romfs_device = false;
+                result = mount_base_program_romfs(
+                    g.applications[g.selected].record.application_id,
+                    status, &romfs_device);
+                if (R_SUCCEEDED(result)) {
+                    context->romfs_active = true;
+                    context->romfs_device = romfs_device;
+                    context->romfs_combined_name = true;
+                    snprintf(mount->romfs, sizeof(mount->romfs), "kdrom:/");
+                }
+            } else {
+                result = mount_nup_romfs_status(status, context, &merged_update);
+                if (R_SUCCEEDED(result))
+                    snprintf(mount->romfs, sizeof(mount->romfs), "kdnrom:/");
+            }
+        }
+        if (is_base) set_program_index_override(-1);
         if (R_SUCCEEDED(result) && merged_update) {
             /* The package is the DLC as updated. */
             mount->version = merged_update->version;
             mount->version_set = true;
         }
     }
-    if (R_SUCCEEDED(result) && context->exefs_active)
+    if (R_SUCCEEDED(result) && input->has_fallback_romfs &&
+        context->romfs_active && pin->fallback_mode != MOUNT_PIN_ABSENT) {
+        bool fallback_device = false;
+        bool fallback_used_base = false;
+        const bool fallback_pinned_patched =
+            pin->fallback_mode == MOUNT_PIN_PATCHED;
+        const bool fallback_pinned_base =
+            pin->fallback_mode == MOUNT_PIN_BASE_ONLY;
+        const bool fallback_base_only =
+            base_only || choice->kind == CONTENT_BASE || fallback_pinned_base;
+        if (fallback_pinned_patched && fallback_base_only) {
+            log_line("nup-fallback-romfs-version-drift program=%u: pinned patched but base-only requested",
+                     input->fallback_romfs_program_index);
+            result = MAKERESULT(Module_Libnx, LibnxError_IoError);
+        } else {
+            Result fallback_result = mount_fallback_program_romfs(
+                g.applications[g.selected].record.application_id,
+                input->fallback_romfs_program_index, fallback_base_only,
+                "kdrom0", &fallback_device, &fallback_used_base);
+            if (R_SUCCEEDED(fallback_result)) {
+                context->fallback_romfs_active = true;
+                context->fallback_romfs_device = fallback_device;
+                if (fallback_pinned_patched && fallback_used_base) {
+                    log_line("nup-fallback-romfs-version-drift program=%u: pinned patched but mount degraded to base-only",
+                             input->fallback_romfs_program_index);
+                    result = MAKERESULT(Module_Libnx, LibnxError_IoError);
+                } else {
+                    if (pin->fallback_mode == MOUNT_PIN_UNDECIDED) {
+                        pin->fallback_mode =
+                            (fallback_base_only || fallback_used_base)
+                                ? MOUNT_PIN_BASE_ONLY : MOUNT_PIN_PATCHED;
+                    }
+                    if (fallback_used_base) g.fallback_romfs_base_only = true;
+                    snprintf(mount->fallback_romfs,
+                             sizeof(mount->fallback_romfs), "kdrom0:/");
+                    mount->report_fallback_merge = log_nup_fallback_merge;
+                    mount->report_fallback_merge_user = (void *)input;
+                    log_line("nup-fallback-romfs-mounted program=%u base-only=%u used-base=%u mode=%u device=kdrom0:/",
+                             input->fallback_romfs_program_index,
+                             (unsigned)fallback_base_only,
+                             (unsigned)fallback_used_base,
+                             (unsigned)pin->fallback_mode);
+                }
+            } else if (pin->fallback_mode != MOUNT_PIN_UNDECIDED) {
+                log_line("nup-fallback-romfs-remount-failed program=%u base-only=%u mode=%u result=0x%08x",
+                         input->fallback_romfs_program_index,
+                         (unsigned)fallback_base_only,
+                         (unsigned)pin->fallback_mode, fallback_result);
+                result = fallback_result;
+            } else {
+                pin->fallback_mode = MOUNT_PIN_ABSENT;
+                g.fallback_romfs_missing = true;
+                log_line("nup-fallback-romfs-warning program=%u base-only=%u result=0x%08x: shared Switch 1 RomFS could not be mounted; continuing with Switch 2 RomFS only",
+                         input->fallback_romfs_program_index,
+                         (unsigned)fallback_base_only, fallback_result);
+            }
+        }
+    }
+    if (R_SUCCEEDED(result) && context->exefs_active) {
         snprintf(mount->exefs, sizeof(mount->exefs), "kdnexe:/");
+        mount->exefs_subsdk_plugins = &g.kaihen_subsdks;
+        mount->report_subsdk_skip = log_nup_subsdk_skip;
+        mount->report_subsdk_skip_user = NULL;
+    }
     if (R_SUCCEEDED(result)) attach_nup_meta(input, choice, base_only, mount);
     if (R_SUCCEEDED(result) && base_only && choice->update_index >= 0) {
-        /* The package holds the base game, not the update's version. */
-        mount->version = g.meta[choice->meta_index].version;
+        /* The package holds the base game, not the update's version or
+           (for Switch 1 titles with an index-0 Switch 2 update) program ID. */
+        const NsApplicationContentMetaStatus *base_status =
+            &g.meta[choice->meta_index];
+        mount->version = base_status->version;
         mount->version_set = true;
+        mount->title_id = resolve_base_program_title_id(
+            base_status, input->program_index);
+        mount->title_id_set = true;
     }
-    if (R_FAILED(result)) unmount_nup_source(context);
-    log_line("nup-source-mount choice=%u kind=%u id=%016llX result=0x%08x exefs=%s romfs=%s",
+    if (R_FAILED(result)) {
+        if (choice->kind == CONTENT_BASE) g_failed_choice_is_base = true;
+        unmount_nup_source(context);
+    }
+    log_line("nup-source-mount choice=%u kind=%u id=%016llX result=0x%08x exefs=%s romfs=%s fallback=%s",
              input->source_id, choice->kind,
-             (unsigned long long)input->title_id, result,
+             (unsigned long long)(mount->title_id_set
+                                      ? mount->title_id : input->title_id),
+             result,
              mount->exefs[0] ? mount->exefs : "-",
-             mount->romfs[0] ? mount->romfs : "-");
+             mount->romfs[0] ? mount->romfs : "-",
+             mount->fallback_romfs[0] ? mount->fallback_romfs : "-");
     return result;
 }
 
 typedef struct {
     PadState *pad;
     const char *message;
+    const NupWriteInfo *write_info;
 } NupUiContext;
 
 /* Set when an FTP server itself fails (start-up or socket error), as
    opposed to the dump being prepared. */
 static bool g_ftp_server_failed;
 
+/* Per-export tracking for SD NUP split output and cleanup status. */
+static bool g_nup_split_used;
+static uint32_t g_nup_split_parts;
+static bool g_nup_multi_export;
+static uint32_t g_nup_completed_files;
+static bool g_nup_last_cleaned_up;
+
 /* Shared progress callbacks --------------------------------------------- */
 
 static bool nup_cancelled(void *user) {
     NupUiContext *context = user;
-    progress_tick(g.progress_total_bytes ? context->message : NULL);
+    if (context->write_info && context->write_info->split &&
+        context->write_info->total_parts > 1 && g.progress_total_bytes) {
+        char detail[192];
+        snprintf(detail, sizeof(detail), "%s (part %u/%u)",
+                 context->message,
+                 context->write_info->active_part + 1,
+                 context->write_info->total_parts);
+        progress_tick(detail);
+    } else {
+        progress_tick(g.progress_total_bytes ? context->message : NULL);
+    }
     return dump_cancelled(context->pad);
 }
 
@@ -429,7 +677,9 @@ static void ftp_status(void *user, const char *status, uint64_t transferred,
     draw_ftp();
 }
 
-static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
+static size_t build_nup_inputs_filtered(NupInput *inputs, size_t capacity,
+                                        u8 forced_program_index,
+                                        bool include_dlc) {
     Application *app = &g.applications[g.selected];
     /* NUP SPEC §3.1.2 allows one base package per container. Game already
        contains the base, so a NUP skips a separately selected Base game;
@@ -442,6 +692,7 @@ static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
     for (s32 i = 0; i < g.choice_count && count < capacity; ++i) {
         ContentChoice *choice = &g.choices[i];
         if (!choice->selected) continue;
+        if (choice->kind == CONTENT_DLC && !include_dlc) continue;
         if (choice->kind == CONTENT_BASE && game_selected &&
             g.output_format == OUTPUT_NUP) {
             log_line("nup-input-skip-base reason=game-selected");
@@ -452,30 +703,77 @@ static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
         memset(input, 0, sizeof(*input));
         input->source_id = (u32)i;
         input->program_index = PROGRAM_INDEX_AUTO;
-        if (choice->kind == CONTENT_GAME) {
-            input->title_id = app->record.application_id;
-            input->version = choice->update_index >= 0
-                ? g.meta[choice->update_index].version : meta->version;
-            input->kind = NUP_KIND_BASE;
-            input->layout = NUP_LAYOUT_GAME;
+        if (choice->kind == CONTENT_GAME || choice->kind == CONTENT_BASE) {
+            const bool is_game = choice->kind == CONTENT_GAME;
+            const NsApplicationContentMetaStatus *program_status =
+                is_game && choice->update_index >= 0
+                    ? &g.meta[choice->update_index] : meta;
+            const u64 default_title_id = is_game
+                ? app->record.application_id : meta->application_id;
+            const u32 version = program_status->version;
+            const u8 default_layout = is_game
+                ? NUP_LAYOUT_GAME : NUP_LAYOUT_BASE;
 
-            /* Multi-program titles: one input per program, each in its own
-               folder (game_switch1/ + game_switch2/ for Switch 2 Editions,
-               see game_program_folders). */
-            u8 programs[8] = {0};
-            char folders[8][GAME_FOLDER_SIZE] = {{0}};
-            s32 program_count = game_program_folders(programs, folders, 8);
+            if (g.output_format == OUTPUT_NUP) {
+                GameProgramList programs;
+                load_status_programs_with_base(
+                    program_status,
+                    is_game && choice->update_index >= 0 &&
+                        choice->update_index != choice->meta_index
+                        ? meta : NULL,
+                    &programs);
+                ProgramPlanInput planned[MAX_GAME_PROGRAMS];
+                u8 chosen_program = PROGRAM_INDEX_AUTO;
+                size_t planned_count = plan_program_inputs(
+                    planned, MAX_GAME_PROGRAMS, (u32)i, default_title_id,
+                    version, NUP_KIND_BASE, default_layout,
+                    NUP_LAYOUT_GAME_PROGRAM, true, &programs,
+                    forced_program_index, &chosen_program);
+                if ((programs.count > 1 ||
+                     (planned_count && planned[0].has_fallback_romfs)) &&
+                    planned_count) {
+                    log_line("nup-input-select-program kind=%s index=%u title=%016llX count=%d fallback=%d",
+                             is_game ? "game" : "base", chosen_program,
+                             (unsigned long long)planned[0].title_id,
+                             programs.count,
+                             planned[0].has_fallback_romfs
+                                 ? (int)planned[0].fallback_romfs_program_index
+                                 : -1);
+                }
+                for (size_t p = 0; p < planned_count && count < capacity; ++p) {
+                    NupInput *slot = &inputs[count++];
+                    memset(slot, 0, sizeof(*slot));
+                    slot->title_id = planned[p].title_id;
+                    slot->version = planned[p].version;
+                    slot->source_id = planned[p].source_id;
+                    slot->kind = planned[p].kind;
+                    slot->layout = planned[p].layout;
+                    slot->program_index = planned[p].program_index;
+                    slot->has_fallback_romfs = planned[p].has_fallback_romfs;
+                    slot->fallback_romfs_program_index =
+                        planned[p].fallback_romfs_program_index;
+                }
+                continue;
+            }
+
+            /* Extracted and TAR output: one input per program, each in its own
+               folder (game_switch1/ + game_switch2/ or base_switch1/ +
+               base_switch2/ for Switch 2 Editions). */
+            input->title_id = default_title_id;
+            input->version = version;
+            input->kind = NUP_KIND_BASE;
+            input->layout = default_layout;
+
+            u8 programs[MAX_GAME_PROGRAMS] = {0};
+            char folders[MAX_GAME_PROGRAMS][GAME_FOLDER_SIZE] = {{0}};
+            s32 program_count = status_program_folders_with_base(
+                program_status, is_game && choice->update_index >= 0 ? meta : NULL,
+                is_game ? "game" : "base",
+                programs, folders, MAX_GAME_PROGRAMS);
             if (program_count > 1) {
-                const NupInput game = *input;
+                const NupInput base_input = *input;
                 for (s32 p = 0; p < program_count && count < capacity; ++p) {
-                    if (programs[p] && g.output_format == OUTPUT_NUP) {
-                        /* NUP v1 holds one base package: the Switch 1
-                           version (program 0), which is always complete. */
-                        log_line("nup-input-skip-program index=%u",
-                                 programs[p]);
-                        continue;
-                    }
-                    inputs[count] = game;
+                    inputs[count] = base_input;
                     inputs[count].program_index = programs[p];
                     inputs[count].layout = NUP_LAYOUT_FOLDER;
                     memcpy(inputs[count].folder, folders[p],
@@ -485,11 +783,6 @@ static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
                 }
                 continue;
             }
-        } else if (choice->kind == CONTENT_BASE) {
-            input->title_id = meta->application_id;
-            input->version = meta->version;
-            input->kind = NUP_KIND_BASE;
-            input->layout = NUP_LAYOUT_BASE;
         } else {
             input->title_id = meta->application_id;
             input->version = meta->version;
@@ -499,6 +792,11 @@ static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
         ++count;
     }
     return count;
+}
+
+static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
+    return build_nup_inputs_filtered(inputs, capacity, g.nup_program_index,
+                                     true);
 }
 
 static Result nup_ftp_read(void *file, uint64_t offset, void *buffer,
@@ -513,30 +811,113 @@ static Result tar_ftp_read(void *file, uint64_t offset, void *buffer,
 
 static Result create_selected_nup(const char *root, PadState *pad) {
     Application *app = &g.applications[g.selected];
+    refresh_selected_programs();
+    if (ensure_directory(root) != 0)
+        return MAKERESULT(Module_Libnx, LibnxError_IoError);
+
+    if (g.nup_program_index == PROGRAM_INDEX_ALL &&
+        g.game_programs.count > 1) {
+        g_nup_multi_export = true;
+        const int preferred_slot = preferred_nup_program_slot(
+            &g.game_programs, app->record.application_id);
+        uint64_t total_files = 0;
+        uint64_t total_bytes = 0;
+        char base_name[256];
+        build_output_name(app, "", base_name, sizeof(base_name));
+
+        for (int slot = 0; slot < g.game_programs.count; ++slot) {
+            NupInput inputs[MAX_META_STATUS];
+            size_t count = build_nup_inputs_filtered(
+                inputs, MAX_META_STATUS, g.game_programs.indices[slot],
+                slot == preferred_slot);
+            if (!count) continue;
+
+            char suffix[32];
+            format_nup_program_suffix(&g.game_programs, slot,
+                                      suffix, sizeof(suffix));
+            char output[640];
+            snprintf(output, sizeof(output), "%s/%s%s.nup",
+                     root, base_name, suffix);
+
+            char label[64];
+            format_nup_program_label(&g.game_programs, slot,
+                                     label, sizeof(label));
+            char message[128];
+            snprintf(message, sizeof(message),
+                     "Writing %s NUP to SD (%d/%d)...",
+                     label, slot + 1, g.game_programs.count);
+            NupMountContext mount_context = {0};
+            NupWriteInfo write_info = {0};
+            NupUiContext ui_context = {
+                .pad = pad,
+                .message = message,
+                .write_info = &write_info,
+            };
+            g.copied_bytes = 0;
+            g.copied_files = 0;
+            g.progress_total_bytes = 0;
+            draw_progress(message);
+            Result result = nupCreateDirect(
+                output, inputs, count, mount_nup_source, unmount_nup_source,
+                &mount_context, g_copy_buffer, COPY_BUFFER_SIZE,
+                nup_cancelled, &ui_context, &g.progress_total_bytes,
+                &g.copied_bytes, &g.copied_files, &write_info);
+            total_files += g.copied_files;
+            total_bytes += g.copied_bytes;
+            log_line("nup-create-multi slot=%d path=%s split=%u parts=%u result=0x%08x packages=%zu files=%llu bytes=%llu",
+                     slot, output, write_info.split ? 1u : 0u,
+                     write_info.part_count, result, count,
+                     (unsigned long long)g.copied_files,
+                     (unsigned long long)g.copied_bytes);
+            if (R_FAILED(result)) {
+                g_nup_last_cleaned_up = write_info.cleaned_up;
+                g.copied_files = total_files;
+                g.copied_bytes = total_bytes;
+                return result;
+            }
+            ++g_nup_completed_files;
+            if (write_info.split) {
+                g_nup_split_used = true;
+                g_nup_split_parts += write_info.part_count;
+            }
+        }
+        g.copied_files = total_files;
+        g.copied_bytes = total_bytes;
+        return 0;
+    }
+
     NupInput inputs[MAX_META_STATUS];
     size_t count = build_nup_inputs(inputs, MAX_META_STATUS);
     if (!count) return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
-    if (ensure_directory(root) != 0)
-        return MAKERESULT(Module_Libnx, LibnxError_IoError);
     char output[576];
     char name[256];
     build_output_name(app, ".nup", name, sizeof(name));
     snprintf(output, sizeof(output), "%s/%s", root, name);
     NupMountContext mount_context = {0};
+    NupWriteInfo write_info = {0};
     NupUiContext ui_context = {
         .pad = pad,
         .message = "Writing NUP directly to SD...",
+        .write_info = &write_info,
     };
     draw_progress("Inventorying NUP contents...");
     Result result = nupCreateDirect(
         output, inputs, count, mount_nup_source, unmount_nup_source,
         &mount_context, g_copy_buffer, COPY_BUFFER_SIZE,
         nup_cancelled, &ui_context, &g.progress_total_bytes,
-        &g.copied_bytes, &g.copied_files);
-    log_line("nup-create path=%s result=0x%08x packages=%zu files=%llu bytes=%llu",
-             output, result, count, (unsigned long long)g.copied_files,
+        &g.copied_bytes, &g.copied_files, &write_info);
+    log_line("nup-create path=%s split=%u parts=%u result=0x%08x packages=%zu files=%llu bytes=%llu",
+             output, write_info.split ? 1u : 0u, write_info.part_count,
+             result, count, (unsigned long long)g.copied_files,
              (unsigned long long)g.copied_bytes);
+    if (R_SUCCEEDED(result)) {
+        g_nup_completed_files = 1;
+        g_nup_split_used = write_info.split;
+        g_nup_split_parts = write_info.part_count;
+    } else {
+        g_nup_last_cleaned_up = write_info.cleaned_up;
+    }
     return result;
 }
 
@@ -946,15 +1327,9 @@ void explain_known_problem(KnownProblem problem, bool self_matched,
         : problem == KNOWN_PROBLEM_DATA_IN_UPDATE
             ? "The installed base version is incomplete without its update."
             : "This game's license can only be loaded while the game is running.";
-    const u64 application_id = g.count > 0
-        ? g.applications[g.selected].record.application_id : 0;
-    if (!is_switch2_title(application_id))
+    if (!self_matched)
         snprintf(out, size,
-                 "%s kaiHEN cannot run KaiDump inside Switch 1 games yet: a known limitation that KaiDump cannot fix, so there is no need to report it.",
-                 cause);
-    else if (!self_matched)
-        snprintf(out, size,
-                 "%s To %s, start kaiHEN through this game, then open KaiDump from the same hbmenu session.",
+                 "%s To %s, hold R while launching this game (SW2/S2E/64-bit SW1 on kaiHEN 20261201+), then open KaiDump.",
                  cause,
                  problem == KNOWN_PROBLEM_UPDATE_UNREADABLE
                      ? "include the update" : "dump it");
@@ -972,12 +1347,21 @@ void dump_title(PadState *pad) {
     g.screen = SCREEN_RESULT;
     g.romfs_base_only = false;
     g_ftp_server_failed = false;
+    g_failed_choice_is_base = false;
+    g_nup_split_used = false;
+    g_nup_split_parts = 0;
+    g_nup_multi_export = false;
+    g_nup_completed_files = 0;
+    g_nup_last_cleaned_up = false;
     free_nup_meta();
     g_ftp_stop_requested = false;
     g.exefs_base_only = false;
     g.romfs_self_matched = false;
     g.dlc_update_missing = false;
+    g.fallback_romfs_missing = false;
+    g.fallback_romfs_base_only = false;
     reset_dlc_update_decisions();
+    load_kaihen_subsdk_set(&g.kaihen_subsdks);
 
     log_line("export-start title=%016llX name=%s mode=%s destination=%s icons=%u choices=%d selected=%d",
              (unsigned long long)app->record.application_id,
@@ -1012,6 +1396,17 @@ void dump_title(PadState *pad) {
         snprintf(g.status, sizeof(g.status), "kaiHEN was not detected; dump refused");
         log_line("romfs-refused title=%016llX reason=no-kaiHEN",
                  (unsigned long long)app->record.application_id);
+        return;
+    }
+    char overlay_path[256] = {0};
+    if (find_active_kaihen_overlay(app->record.application_id,
+                                   overlay_path, sizeof(overlay_path))) {
+        g.dump_result = MAKERESULT(Module_Libnx, KAIDUMP_ERROR_KAIHEN_OVERLAY);
+        snprintf(g.status, sizeof(g.status),
+                 "Active LayeredFS overlay found (%s). Disable or remove it before dumping.",
+                 overlay_path);
+        log_line("export-refused reason=kaihen-contents-overlay path=%s",
+                 overlay_path);
         return;
     }
     if (g.ftp_enabled) {
@@ -1078,6 +1473,8 @@ void dump_title(PadState *pad) {
                     ? export_combined_game(app->record.application_id, root, pad)
                     : export_selected_content(&g.meta[choice->meta_index], root, pad);
                 if (R_FAILED(result)) {
+                    if (choice->kind == CONTENT_BASE)
+                        g_failed_choice_is_base = true;
                     g.dump_result = result;
                     break;
                 }
@@ -1090,14 +1487,28 @@ void dump_title(PadState *pad) {
     }
     g.progress_active = false;
     if (R_SUCCEEDED(g.dump_result)) {
-        if (!g.ftp_enabled && !g.usb_enabled)
-            snprintf(g.status, sizeof(g.status),
-                     g.output_format == OUTPUT_NUP
-                         ? "%d selected content package%s archived as NUP"
-                         : g.output_format == OUTPUT_TAR
-                             ? "%d selected content package%s archived as TAR"
-                             : "%d selected content package%s exported successfully",
-                     completed, completed == 1 ? "" : "s");
+        if (!g.ftp_enabled && !g.usb_enabled) {
+            if (g.output_format == OUTPUT_NUP && g_nup_split_used) {
+                if (!g_nup_multi_export && g_nup_split_parts > 1) {
+                    snprintf(g.status, sizeof(g.status),
+                             "%d selected content package%s archived as split NUP (%u parts: .00-.%02u)",
+                             completed, completed == 1 ? "" : "s",
+                             g_nup_split_parts, g_nup_split_parts - 1);
+                } else {
+                    snprintf(g.status, sizeof(g.status),
+                             "%d selected content package%s archived as NUP (split for FAT32 into .00+ parts)",
+                             completed, completed == 1 ? "" : "s");
+                }
+            } else {
+                snprintf(g.status, sizeof(g.status),
+                         g.output_format == OUTPUT_NUP
+                             ? "%d selected content package%s archived as NUP"
+                             : g.output_format == OUTPUT_TAR
+                                 ? "%d selected content package%s archived as TAR"
+                                 : "%d selected content package%s exported successfully",
+                         completed, completed == 1 ? "" : "s");
+            }
+        }
         if (g.romfs_base_only || g.exefs_base_only) {
             char explanation[224];
             explain_known_problem(KNOWN_PROBLEM_UPDATE_UNREADABLE,
@@ -1105,16 +1516,36 @@ void dump_title(PadState *pad) {
                                   sizeof(explanation));
             snprintf(g.status, sizeof(g.status),
                      "Only the base version was exported. %s", explanation);
+        } else if (g.fallback_romfs_missing) {
+            snprintf(g.status, sizeof(g.status),
+                     g.romfs_self_matched
+                         ? "Exported without shared Switch 1 RomFS data; the companion Switch 1 program could not be mounted."
+                         : "Exported without shared Switch 1 RomFS data. Launch KaiDump by holding R on this Switch 2 Edition game to include shared audio and assets.");
+        } else if (g.fallback_romfs_base_only) {
+            snprintf(g.status, sizeof(g.status),
+                     g.romfs_self_matched
+                         ? "Shared Switch 1 RomFS used the base version because the update's Switch 1 data could not be opened."
+                         : "Shared Switch 1 RomFS used the base version because the update's Switch 1 data could not be opened. Launch KaiDump by holding R on this game for full patched data.");
         } else if (g.dlc_update_missing) {
             snprintf(g.status, sizeof(g.status),
-                     "Some DLC was exported without its DLC update. The console only applies DLC updates for a running game, so they usually cannot be included yet: a known limitation, so there is no need to report it.");
+                     g.romfs_self_matched
+                         ? "Some DLC was exported without its DLC update; the console did not expose the merged add-on data."
+                         : "Some DLC was exported without its DLC update. Hold R while launching this game to open KaiDump and include DLC updates.");
         }
     } else if (R_MODULE(g.dump_result) == Module_Libnx &&
                R_DESCRIPTION(g.dump_result) == KAIDUMP_ERROR_CANCELED) {
-        snprintf(g.status, sizeof(g.status),
-                 (g.ftp_enabled || g.usb_enabled)
-                     ? "Cancelled; no dump data was written to SD"
-                     : "Cancelled; partial output was kept");
+        if (g.ftp_enabled || g.usb_enabled) {
+            snprintf(g.status, sizeof(g.status),
+                     "Cancelled; no dump data was written to SD");
+        } else if (g.output_format == OUTPUT_NUP && g_nup_last_cleaned_up) {
+            snprintf(g.status, sizeof(g.status),
+                     g_nup_completed_files > 0
+                         ? "Cancelled; completed NUP was kept; incomplete output was removed"
+                         : "Cancelled; incomplete output was removed");
+        } else {
+            snprintf(g.status, sizeof(g.status),
+                     "Cancelled; partial output was kept");
+        }
     } else if (sourceIoHadReadError()) {
         snprintf(g.status, sizeof(g.status),
                  "RomFS read failed; retry or verify the installed game data");
@@ -1122,6 +1553,11 @@ void dump_title(PadState *pad) {
                R_DESCRIPTION(g.dump_result) == TAR_ERROR_FAT32_LIMIT) {
         snprintf(g.status, sizeof(g.status),
                  "The SD card is FAT32 and cannot store this TAR; use FTP, USB, or Extracted Files");
+    } else if (R_MODULE(g.dump_result) == Module_Libnx &&
+               R_DESCRIPTION(g.dump_result) ==
+                   KAIDUMP_ERROR_EXEFS_MISMATCH) {
+        snprintf(g.status, sizeof(g.status),
+                 "ExeFS program ID mismatch; unswap or disable any active LayeredFS overlay before dumping");
     } else if (R_MODULE(g.dump_result) == Module_Libnx &&
                R_DESCRIPTION(g.dump_result) ==
                    KAIDUMP_ERROR_FAT32_FILE_LIMIT) {
@@ -1132,9 +1568,19 @@ void dump_title(PadState *pad) {
         format_result_code(code, sizeof(code), g.dump_result);
         const KnownProblem problem =
             known_problem_for_result(g.dump_result);
-        if ((problem == KNOWN_PROBLEM_DATA_IN_UPDATE &&
-             find_program_status(NcmContentMetaType_Patch)) ||
-            problem == KNOWN_PROBLEM_LICENSE) {
+        if (g_failed_choice_is_base &&
+            problem == KNOWN_PROBLEM_DATA_IN_UPDATE &&
+            find_program_status(NcmContentMetaType_Patch)) {
+            snprintf(g.status, sizeof(g.status),
+                     "Base game on this game card has no standalone data (%s). Deselect Base game and export Game with its update instead.",
+                     code);
+            log_line("export-retry-hint title=%016llX reason=base-card-no-data switch2=%u self-match=%u",
+                     (unsigned long long)app->record.application_id,
+                     is_switch2_title(app->record.application_id),
+                     g.romfs_self_matched);
+        } else if ((problem == KNOWN_PROBLEM_DATA_IN_UPDATE &&
+                    find_program_status(NcmContentMetaType_Patch)) ||
+                   problem == KNOWN_PROBLEM_LICENSE) {
             /* Expected: the base is incomplete without its unreadable
                update (Hogwarts Legacy, Dave the Diver), or the game's
                license only loads while it runs. Say why, not "see log". */
@@ -1160,9 +1606,16 @@ void dump_title(PadState *pad) {
             /* Nothing is written to SD for FTP or USB, so nothing was kept. */
             snprintf(g.status, sizeof(g.status),
                      "Export failed (%s); nothing was written to SD", code);
-        } else if (!g.copied_files && !g.copied_bytes) {
+        } else if ((!g.copied_files && !g.copied_bytes) ||
+                   (g.output_format == OUTPUT_NUP && g_nup_last_cleaned_up &&
+                    !g_nup_completed_files)) {
             snprintf(g.status, sizeof(g.status),
                      "Export failed (%s); nothing was written", code);
+        } else if (g.output_format == OUTPUT_NUP && g_nup_last_cleaned_up &&
+                   g_nup_completed_files > 0) {
+            snprintf(g.status, sizeof(g.status),
+                     "One content section failed (%s); completed NUP was kept",
+                     code);
         } else {
             snprintf(g.status, sizeof(g.status),
                      "One content section failed (%s); successful output was kept",

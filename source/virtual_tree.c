@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <reent.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -104,6 +105,7 @@ static off_t tree_seek(struct _reent *r, void *state, off_t position,
         : origin == SEEK_CUR ? (int64_t)file->position
         : origin == SEEK_END ? (int64_t)file->size : -1;
     if (base < 0 || position < -base ||
+        (position > 0 && base > INT64_MAX - position) ||
         (uint64_t)(base + position) > file->size) {
         r->_errno = EINVAL;
         return -1;
@@ -160,7 +162,13 @@ static int tree_dirnext(struct _reent *r, DIR_ITER *iterator,
         return -1;
     }
     ++directory->index;
-    strcpy(filename, entry.name);
+    size_t name_len = strnlen(entry.name, sizeof(entry.name));
+    if (name_len > NAME_MAX) {
+        r->_errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(filename, entry.name, name_len);
+    filename[name_len] = '\0';
     fill_stat(st, &entry);
     return 0;
 }
@@ -180,7 +188,7 @@ static int tree_statvfs(struct _reent *r, const char *path,
     st->f_bsize = 4096;
     st->f_frsize = 4096;
     st->f_blocks = (size + 4095) / 4096;
-    st->f_namemax = FS_MAX_PATH - 1;
+    st->f_namemax = NAME_MAX;
     return 0;
 }
 

@@ -1,27 +1,42 @@
-# KaiDump
+# KaiDump (Switch 2 Edition Fork)
 
-KaiDump is a title dumper for Switch 2 consoles running kaiHEN. It has a simple
-graphical interface for choosing a game, selecting its content, and exporting
-it to an SD card or computer.
+KaiDump is a read-only title backup tool for Nintendo Switch 2 consoles running
+kaiHEN. It provides a simple graphical interface for selecting legally owned
+titles installed on your console or inserted game cards and exporting them to an
+SD card or computer.
 
-The project is still experimental, but Switch 1 and Switch 2 titles, updates,
-DLC, ExeFS, and RomFS are supported. KaiDump only reads game content and does
-not modify games or NAND.
+This fork builds on [BlafKing/KaiDump](https://github.com/BlafKing/KaiDump) with
+full Nintendo Switch 2 Edition support, Switch 2 firmware 23.0.1 metadata fixes,
+injected `subsdk` cleanup, and LayeredFS contamination guards. KaiDump only
+reads game content and never writes to game data or NAND.
 
 ## Features
 
-- Grid and list views with game names and icons
-- Base game, update, and DLC selection
-- Extracted files, TAR archives, and NUP packages
-- Export to SD card, FTP, or USB
+- Grid and list views with plain-ASCII export paths and localized game icons
+- Base game, update, Switch 2 Edition Upgrade Pack, and DLC selection
+- Extracted files, TAR archives, and NUP packages (with automatic FAT32
+  multi-part `.nup.00`/`.nup.01` splitting for > 4 GiB SD card dumps)
+- Switch 2 Edition `Program` selector: defaults to `Program 1 (Switch 2)` with
+  automatic shared Switch 1 (`program0`) RomFS merging for self-contained NUPs,
+  plus `All programs (2 NUPs)` for SD card export
+- `Game icons` toggle for including or omitting extra localized icons
+- Automatic stripping of kaiHEN injected `subsdk` plugins and duplicate slots
+- Pre-dump check for active `/kaihen/contents/<id>/` LayeredFS overlays and
+  ExeFS `main.npdm` program ID verification
+- Export to SD card, read-only FTP, or USB MTP
 
 TAR is the quickest single-file format. NUP takes longer to prepare because it
-needs to inspect and hash every file first.
+hashes every file first. See [`S2E_CHANGES.md`](S2E_CHANGES.md) for the full
+changelog.
 
 ## Requirements
 
-- kaiHEN 20261117b or newer
-- Enough free SD card space when exporting locally
+- kaiHEN 20261117b or newer (kaiHEN 20261201 or newer for launching via 64-bit
+  Switch 1 titles)
+- Enough free SD card space when exporting locally (note: on FAT32 cards, NUP
+  archives over 4 GiB are automatically split into `0xFFFF0000`-byte `.nup.00`,
+  `.nup.01`, ... parts; exFAT cards keep a single `.nup` file, while TAR and
+  individual Extracted files over 4 GiB require exFAT, USB, or FTP)
 - A LAN connection for FTP, or a USB data cable for USB transfers
 
 ## Installation
@@ -33,12 +48,14 @@ needs to inspect and hash every file first.
 ## Usage
 
 1. Select a game from the title browser.
-2. Choose the game content and DLC you want to export.
-3. Select Extracted, TAR, or NUP.
-4. Choose SD card, FTP, or USB as the destination.
-5. Review the selection and start the export.
+2. Choose the game content and DLC you want to export (required Switch 2
+   Edition Upgrade Packs are preselected automatically).
+3. Select Extracted, TAR, or NUP, along with destination, `Game icons`, and
+   (for multi-program NUPs) `Program`.
+4. Review the confirmation screen and start the export.
 
-If a title fails, try starting kaiHEN through that title, then launch KaiDump from the same hbmenu session and retry.
+If a title or update fails to read, start kaiHEN by holding **R** on that
+title, then open KaiDump from the same hbmenu session and retry.
 
 SD card exports are saved under:
 
@@ -47,51 +64,48 @@ sdmc:/switch/KaiDump/dumps/Game title [Title ID]/
 ```
 
 Extracted and TAR dumps put the game in `game/` (`exefs/`, `romfs/`,
-`control.nacp` and the game's icons) and DLC in `dlc/`. Nintendo Switch 2
-Editions contain two versions of the game, which go in `game_switch1/` and
-`game_switch2/`; keep both, as some Switch 2 versions use data from the
-Switch 1 version. NUP files hold the Switch 1 version of these games.
+`control.nacp`, and optional `icon_<Language>.dat` files) and DLC in `dlc/`.
+Nintendo Switch 2 Editions contain two programs, exported into `game_switch1/`
+and `game_switch2/` for Extracted/TAR. For NUP exports, KaiDump defaults to the
+native Switch 2 program (`Program 1`) and automatically merges shared Switch 1
+RomFS assets so the resulting `.nup` is self-contained; choose `All programs`
+on SD to write separate `[Switch1].nup` and `[Switch2].nup` files.
 
 FTP shows the address to connect to once the server starts. FTP access is
 read-only, so files cannot be uploaded or deleted. Set your FTP client to
 binary transfers (in FileZilla: Transfer > Transfer type > Binary). In ASCII
-or "Auto" mode, clients change line endings on their side, which also
-corrupts files without an extension such as ExeFS binaries, so KaiDump
-refuses downloads in ASCII mode.
+or "Auto" mode, clients rewrite line endings and corrupt binary files, so
+KaiDump refuses downloads in ASCII mode.
 
 For USB, connect the console after the USB screen appears and open the
 `KaiDump` device on your computer. Windows supports MTP directly. Linux can use
 libmtp, GVfs, or KIO, while macOS needs an MTP application such as OpenMTP.
 
-Press B to cancel an export or stop a transfer server. Existing destination
+Press **B** to cancel an export or stop a transfer server. Existing destination
 files with the same name are replaced.
 
 ## Known limitations
 
-These are known and do not need to be reported as issues.
+- **Updates of titles not hosting hbmenu**: The console only merges an update
+  into a title while that title is running. Start kaiHEN by holding **R** on
+  the target title (Switch 2 titles and supported 64-bit Switch 1 titles) and
+  open KaiDump from that hbmenu session to dump patched data; otherwise KaiDump
+  falls back to the base version. 32-bit Switch 1 titles cannot host hbmenu and
+  are dumped as base only.
+- **Games that keep their data in the update** cannot be dumped when the update
+  cannot be read, because the installed base version is incomplete on its own.
+- **Some digital titles only load their license while running** and require
+  launching KaiDump through that title.
+- **DLC updates**: The console only merges DLC updates while the owning game
+  is running. Start kaiHEN by holding **R** on the target game and open KaiDump
+  from that hbmenu session to include DLC updates; otherwise the base DLC is
+  dumped instead.
+- **Active LayeredFS overlays**: If a matching title ID has an active overlay
+  under `sdmc:/kaihen/contents/<id>/`, KaiDump refuses the dump to avoid
+  exporting modified files. Disable or remove the overlay and retry.
 
-- **Updates of Switch 1 games cannot be dumped.** The console only merges
-  an update into its game while that game is running, and kaiHEN can only
-  run KaiDump inside Switch 2 games. KaiDump then dumps the base version.
-  This also applies to the Switch 1 version of Switch 2 Editions; their
-  Switch 2 version usually comes complete with the update and is dumped as
-  normal. It is a kaiHEN limitation that KaiDump cannot fix for now.
-- **Updates of Switch 2 games** can only be dumped when kaiHEN was started
-  through that game. Start kaiHEN through the game, then open KaiDump from
-  the same hbmenu session.
-- **Games that keep their data in the update** cannot be dumped when the
-  update cannot be read, because the installed base version is incomplete on
-  its own and there is nothing to fall back to. Examples are Hogwarts Legacy
-  and Dave the Diver.
-- **Some games only load their license while they are running.** They cannot
-  be dumped unless kaiHEN was started through them, which is only possible
-  for Switch 2 games.
-- **DLC updates** are usually not included, for the same reason as game
-  updates. The DLC is then dumped without its update.
-
-KaiDump checks the installed update when you open a game. If it cannot be
-read, the Game row and the confirmation screen say so before you start the
-dump.
+KaiDump checks the installed update when you open a game. If it cannot be read,
+the Game row and the confirmation screen report this before you start the dump.
 
 ## Logs
 
@@ -143,9 +157,8 @@ An overview of the source tree is available in
 
 ## Credits
 
-KaiDump uses parts of
-[OunceMTP](https://github.com/venustrikes/ouncemtp) for USB transfers. The
-included code is covered by the ISC license in
-[`licenses/OunceMTP-ISC.txt`](licenses/OunceMTP-ISC.txt).
-
-Thanks to the kaiHEN, libounce, hbloader, and homebrew communities for making this project possible!
+- Upstream [KaiDump](https://github.com/BlafKing/KaiDump) by BlafKing / TomDom
+- USB MTP support uses parts of
+  [OunceMTP](https://github.com/venustrikes/ouncemtp), covered by the ISC
+  license in [`licenses/OunceMTP-ISC.txt`](licenses/OunceMTP-ISC.txt)
+- Thanks to the kaiHEN, libounce, hbloader, and homebrew communities

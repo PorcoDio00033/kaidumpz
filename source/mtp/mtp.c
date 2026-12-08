@@ -1347,8 +1347,12 @@ bool mtp_init(const mtp_config_t *cfg)
     g_cmd    = aligned_alloc(0x1000, CMD_BUF_SZ);
     g_resp   = aligned_alloc(0x1000, CMD_BUF_SZ);
     dbuf_init(&g_db);
-    if (!g_buf[0] || !g_buf[1] || !g_cmd || !g_resp) return false;
-    return objdb_init(cfg->root_path);
+    if (!g_buf[0] || !g_buf[1] || !g_cmd || !g_resp ||
+        !objdb_init(cfg->root_path)) {
+        mtp_exit();
+        return false;
+    }
+    return true;
 }
 
 void mtp_exit(void)

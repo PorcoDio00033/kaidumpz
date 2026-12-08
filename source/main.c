@@ -83,6 +83,7 @@ int main(void) {
     if (serviceIsActive(&g_license_context)) serviceClose(&g_license_context);
     if (serviceIsActive(&g_license_application_context))
         serviceClose(&g_license_application_context);
+    close_self_filesystem_session();
     close_ns();
     log_line("KaiDump exit");
     if (g_log) fclose(g_log);
