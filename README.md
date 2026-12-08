@@ -1,5 +1,7 @@
 # KaiDump (Switch 2 Edition Fork)
 
+**[Download KaiDump.nro (Latest Release)](https://gitlab.com/rushinz/kaidumpz/-/releases/permalink/latest/downloads/KaiDump.nro)** | **[All Releases](https://gitlab.com/rushinz/kaidumpz/-/releases)** | **[Changelog](S2E_CHANGES.md)**
+
 KaiDump is a read-only title backup tool for Nintendo Switch 2 consoles running
 kaiHEN. It provides a simple graphical interface for selecting legally owned
 titles installed on your console or inserted game cards and exporting them to an
@@ -41,7 +43,7 @@ changelog.
 
 ## Installation
 
-1. Download `KaiDump.nro` from the latest release.
+1. Download [`KaiDump.nro`](https://gitlab.com/rushinz/kaidumpz/-/releases/permalink/latest/downloads/KaiDump.nro) from the [latest release](https://gitlab.com/rushinz/kaidumpz/-/releases).
 2. Copy it to `sdmc:/switch/KaiDump/KaiDump.nro`.
 3. Start kaiHEN, open hbmenu, and launch KaiDump.
 
