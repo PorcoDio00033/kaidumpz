@@ -466,7 +466,7 @@ static Result copy_selected_exefs(
     FsFileSystem filesystem = {0};
     Result result = open_title_exefs(
         &filesystem, g.applications[g.selected].record.application_id,
-        status, NULL);
+        status, NULL, NULL);
     if (R_SUCCEEDED(result)) {
         result = copy_exefs_filesystem(&filesystem, destination, pad);
         close_code_filesystem(&filesystem);
@@ -664,7 +664,7 @@ static Result export_combined_program(u64 application_id,
     FsFileSystem exefs = {0};
     Result exefs_result = open_title_exefs(
         &exefs, application_id, selected,
-        selected == update ? base : NULL);
+        selected == update ? base : NULL, NULL);
     if (R_FAILED(exefs_result) && selected == update && base) {
         log_line("exefs-warning base-only: the update ExeFS could not be opened (0x%08x); using the base ExeFS",
                  exefs_result);
@@ -677,7 +677,7 @@ static Result export_combined_program(u64 application_id,
             romfs_device = false;
             romfs_mounted = false;
         }
-        exefs_result = open_title_exefs(&exefs, application_id, base, NULL);
+        exefs_result = open_title_exefs(&exefs, application_id, base, NULL, NULL);
         if (R_SUCCEEDED(exefs_result)) g.exefs_base_only = true;
         if (R_SUCCEEDED(exefs_result) && had_romfs) {
             /* The mounted RomFS included the update; with the base ExeFS
@@ -742,7 +742,7 @@ static UpdateCheck probe_program_update(u64 application_id, int program_index,
         unmount_title_romfs("kdrom", romfs_device);
         FsFileSystem exefs = {0};
         Result exefs_result = open_title_exefs(&exefs, application_id, base,
-                                               NULL);
+                                               NULL, NULL);
         if (R_FAILED(exefs_result)) {
             *out_result = exefs_result;
             return UPDATE_CHECK_FAILS;
@@ -766,7 +766,7 @@ static UpdateCheck probe_program_update(u64 application_id, int program_index,
 
     FsFileSystem exefs = {0};
     Result exefs_result = open_title_exefs(&exefs, application_id, update,
-                                           base);
+                                           base, NULL);
     if (R_SUCCEEDED(exefs_result)) {
         close_code_filesystem(&exefs);
         return UPDATE_CHECK_INCLUDED;
@@ -775,7 +775,7 @@ static UpdateCheck probe_program_update(u64 application_id, int program_index,
        RomFS, which must both open on their own. */
     *out_result = exefs_result;
     if (!base) return UPDATE_CHECK_FAILS;
-    exefs_result = open_title_exefs(&exefs, application_id, base, NULL);
+    exefs_result = open_title_exefs(&exefs, application_id, base, NULL, NULL);
     if (R_FAILED(exefs_result)) {
         *out_result = exefs_result;
         return UPDATE_CHECK_FAILS;

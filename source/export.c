@@ -103,10 +103,10 @@ static void unmount_nup_exefs(NupMountContext *context) {
 static Result mount_nup_exefs_status(
     const NsApplicationContentMetaStatus *status,
     const NsApplicationContentMetaStatus *original_status,
-    u64 program_id, NupMountContext *context) {
+    u64 program_id, NupMountContext *context, FsCodeInfo *code_info) {
     FsFileSystem filesystem = {0};
     Result result = open_title_exefs(
-        &filesystem, program_id, status, original_status);
+        &filesystem, program_id, status, original_status, code_info);
     if (R_SUCCEEDED(result)) {
         int device = fsdevMountDevice("kdnexe", filesystem);
         log_line("nup-exefs-mount device=%d", device);
@@ -125,7 +125,8 @@ static Result mount_nup_exefs_status(
 static Result mount_nup_combined_exefs(
     const ContentChoice *choice, u8 program_index, bool force_base_only,
     bool allow_base_fallback, NupMountContext *context,
-    bool *exefs_base_only, bool *patch_omits_program) {
+    bool *exefs_base_only, bool *patch_omits_program,
+    FsCodeInfo *code_info) {
     *exefs_base_only = false;
     if (patch_omits_program) *patch_omits_program = false;
     Application *app = &g.applications[g.selected];
@@ -139,11 +140,11 @@ static Result mount_nup_combined_exefs(
            Edition Patch carrying only program1 while program0 stays on base). */
         if (patch_omits_program) *patch_omits_program = true;
         return mount_nup_exefs_status(
-            original, NULL, app->record.application_id, context);
+            original, NULL, app->record.application_id, context, code_info);
     }
     if (force_base_only && original) {
         Result result = mount_nup_exefs_status(
-            original, NULL, app->record.application_id, context);
+            original, NULL, app->record.application_id, context, code_info);
         if (R_SUCCEEDED(result)) {
             g.exefs_base_only = true;
             *exefs_base_only = true;
@@ -151,14 +152,15 @@ static Result mount_nup_combined_exefs(
         return result;
     }
     Result result = mount_nup_exefs_status(
-        &g.meta[index], original, app->record.application_id, context);
+        &g.meta[index], original, app->record.application_id, context,
+        code_info);
     if (R_FAILED(result) && original && allow_base_fallback &&
         !(R_MODULE(result) == Module_Libnx &&
           R_DESCRIPTION(result) == LibnxError_TooManyDevOpTabs)) {
         log_line("exefs-warning base-only: the update ExeFS could not be opened (0x%08x); using the base ExeFS",
                  result);
         result = mount_nup_exefs_status(
-            original, NULL, app->record.application_id, context);
+            original, NULL, app->record.application_id, context, code_info);
         if (R_SUCCEEDED(result)) {
             g.exefs_base_only = true;
             *exefs_base_only = true;
@@ -407,6 +409,7 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
     NsApplicationContentMetaStatus *status = &g.meta[choice->meta_index];
     Result result = 0;
     bool base_only = false;
+    FsCodeInfo captured_code_info = {0};
 
     if (choice->kind == CONTENT_GAME) {
         const bool pinned_base = pin->primary_mode == MOUNT_PIN_BASE_ONLY;
@@ -419,7 +422,8 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
         result = mount_nup_combined_exefs(choice, input->program_index,
                                           pinned_base, !pinned_patched,
                                           context, &exefs_base_only,
-                                          &patch_omits_program);
+                                          &patch_omits_program,
+                                          &captured_code_info);
         if (R_FAILED(result) && pinned_patched) {
             log_line("nup-primary-exefs-remount-failed choice=%u program=%u result=0x%08x",
                      input->source_id, input->program_index, result);
@@ -470,7 +474,7 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
                     result = mount_nup_exefs_status(
                         &g.meta[choice->meta_index], NULL,
                         g.applications[g.selected].record.application_id,
-                        context);
+                        context, &captured_code_info);
                     if (R_SUCCEEDED(result)) g.exefs_base_only = true;
                     base_only = true;
                 }
@@ -492,7 +496,8 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
                     ? -1 : input->program_index);
             result = mount_nup_exefs_status(
                 status, NULL,
-                g.applications[g.selected].record.application_id, context);
+                g.applications[g.selected].record.application_id, context,
+                &captured_code_info);
         }
         const NsApplicationContentMetaStatus *merged_update = NULL;
         if (R_SUCCEEDED(result)) {
@@ -577,6 +582,10 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
                          (unsigned)fallback_base_only, fallback_result);
             }
         }
+    }
+    if (R_SUCCEEDED(result) && captured_code_info.is_signed) {
+        mount->code_info = captured_code_info;
+        mount->code_info_signed = true;
     }
     if (R_SUCCEEDED(result) && context->exefs_active) {
         snprintf(mount->exefs, sizeof(mount->exefs), "kdnexe:/");

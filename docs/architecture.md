@@ -33,6 +33,18 @@ affect Switch 1 and Switch 2 compatibility.
 walks the files and writes extracted output. It has no title-discovery or UI
 responsibilities.
 
+## NUP codeinfo
+
+When KaiDump mounts a program's ExeFS for NUP output, `open_title_exefs`
+retains the `FsCodeInfo` returned by the `fsp-ldr` code-filesystem open
+only if that open succeeded and `is_signed`. `build_package_meta` then
+emits it, raw, as meta TLV `0x000B` (`NUP_TLV_CODEINFO`; `sizeof(FsCodeInfo)`
+bytes, `0x1A4` on Switch 2), per package. Readers that do not know the
+type skip it. The TLV lets SeedSwap rebuild the program NCA header from
+the game's own signature instead of borrowing a donor's; it is not the
+NCA header signature and does not make the merged `.nup` tree a signed
+NCA. Unsigned opens emit no codeinfo TLV.
+
 ## Output backends
 
 - Extracted output uses the virtual tree for inventory and direct file access.

@@ -1222,8 +1222,10 @@ Result mount_base_title_romfs(u64 application_id, bool *romfs_device) {
 /* ExeFS ------------------------------------------------------------------ */
 
 static Result open_code_filesystem(FsFileSystem *out, u64 program_id,
-                                   u8 storage_id, u8 attributes) {
+                                   u8 storage_id, u8 attributes,
+                                   FsCodeInfo *code_info_out) {
     const u64 started = armGetSystemTick();
+    if (code_info_out) memset(code_info_out, 0, sizeof(*code_info_out));
     FsCodeInfo code_info = {0};
     Handle loader_override = smGetServiceOverride(smEncodeName("fsp-ldr"));
     log_line("exefs-fsldr-begin program=%016llX storage=%u attributes=%u override=%s handle=0x%x",
@@ -1257,6 +1259,8 @@ static Result open_code_filesystem(FsFileSystem *out, u64 program_id,
              result,
              (unsigned long long)(armTicksToNs(
                  armGetSystemTick() - started) / 1000));
+    if (R_SUCCEEDED(result) && code_info.is_signed && code_info_out)
+        *code_info_out = code_info;
     return result;
 }
 
@@ -3072,7 +3076,9 @@ static Result verify_exefs_npdm_program_id(FsFileSystem *filesystem,
 Result open_title_exefs(
     FsFileSystem *out, u64 program_id,
     const NsApplicationContentMetaStatus *selected,
-    const NsApplicationContentMetaStatus *original) {
+    const NsApplicationContentMetaStatus *original,
+    FsCodeInfo *code_info) {
+    if (code_info) memset(code_info, 0, sizeof(*code_info));
     if (!out || !selected)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
@@ -3180,7 +3186,7 @@ Result open_title_exefs(
                      open_storages[0], storage_id, result);
         }
         result = open_code_filesystem(
-            out, runtime_program_id, storage_id, (u8)attributes);
+            out, runtime_program_id, storage_id, (u8)attributes, code_info);
         log_line("exefs-open-code application=%016llX runtime=%016llX selected=%016llX storage=%u attributes=%u result=0x%08x",
                  (unsigned long long)program_id,
                  (unsigned long long)runtime_program_id,
@@ -3212,7 +3218,7 @@ Result open_title_exefs(
             if (R_FAILED(prepare_result)) continue;
 
             result = open_code_filesystem(
-                out, runtime_program_id, storage_id, (u8)attributes);
+                out, runtime_program_id, storage_id, (u8)attributes, code_info);
             log_line("exefs-open-code-retry source=%016llX application=%016llX runtime=%016llX result=0x%08x",
                      (unsigned long long)license->application_id,
                      (unsigned long long)program_id,
@@ -3251,7 +3257,7 @@ Result open_title_exefs(
             close_code_filesystem(out);
             svcSleepThread(50000000ULL);
             result = open_code_filesystem(
-                out, runtime_program_id, storage_id, (u8)attributes);
+                out, runtime_program_id, storage_id, (u8)attributes, code_info);
             if (R_FAILED(result)) break;
             inspect_exefs_root(out, attempt, &entries, &dir_count, &hidden);
             if (cache) {

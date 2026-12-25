@@ -29,6 +29,11 @@ enum {
     NUP_TLV_SOURCE_DUMP = 0x0008,
     NUP_TLV_LOCALIZED_TITLES = 0x0009,
     NUP_TLV_LOCALIZED_ICONS = 0x000A,
+    /* Raw FsCodeInfo (sizeof(FsCodeInfo); 0x1A4 on Switch 2) returned by
+       the fsp-ldr code-filesystem open, only when signed. It lets a reader
+       rebuild the program NCA header from the game's own signature instead
+       of borrowing a donor's; readers that do not know it skip it. */
+    NUP_TLV_CODEINFO = 0x000B,
 };
 
 enum {
@@ -100,6 +105,11 @@ typedef struct {
        type. The NPDM, build ID and provenance TLVs are added by nup. */
     const void *meta;
     size_t meta_size;
+    /* FsCodeInfo returned by the fsp-ldr code-filesystem open for this
+       package's program, retained only when the open succeeded and
+       is_signed. build_package_meta emits it as NUP_TLV_CODEINFO. */
+    FsCodeInfo code_info;
+    bool code_info_signed;
     /* Set when the mounted content is not the version or title ID the input
        asked for: the base game because its update could not be opened (such as
        a Switch 1 base under an unreadable index-0 Switch 2 update), or a DLC

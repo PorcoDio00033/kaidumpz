@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Format contract for NUP meta TLV 0x000B (FsCodeInfo).
+
+This test does not run KaiDump or SeedSwap. It pins the wire agreement both
+sides implement: KaiDump's build_package_meta() serializer (8-byte header:
+type u16 LE, reserved u16, size u32 LE, payload) and SeedSwap's field()
+parser. If either side changes the layout, update this test and both sides
+together.
+
+Run: uv run python3 tests/test_codeinfo_tlv.py
+"""
+
+import struct
+
+CODEINFO_TYPE = 0x000B
+CODEINFO_SIZE = 0x1A4
+IS_SIGNED_OFFSET = 0x1A0
+
+
+def serialize(records):
+    block = b""
+    for typ, payload in records:
+        block += struct.pack("<HHI", typ, 0, len(payload)) + payload
+    return block
+
+
+def field(block, typ):
+    """Mirror of SeedSwap's field(): first record of type, or None."""
+    at = 0
+    while at + 8 <= len(block):
+        rec_type = struct.unpack_from("<H", block, at)[0]
+        size = struct.unpack_from("<I", block, at + 4)[0]
+        if size > len(block) - at - 8:
+            break
+        if rec_type == typ and size:
+            return block[at + 8:at + 8 + size]
+        at += 8 + size
+    return None
+
+
+def make_codeinfo(signed=True):
+    data = bytearray(CODEINFO_SIZE)
+    data[0:8] = b"KAI-DUMP"
+    data[IS_SIGNED_OFFSET] = 1 if signed else 0
+    return bytes(data)
+
+
+def test_round_trip():
+    ci = make_codeinfo()
+    block = serialize([(0x0001, b"main.npdm"), (CODEINFO_TYPE, ci), (0x0007, b"\x00" * 0x20)])
+    got = field(block, CODEINFO_TYPE)
+    assert got == ci, "codeinfo TLV did not round-trip"
+    assert len(got) == CODEINFO_SIZE
+
+
+def test_unsigned_is_not_emitted():
+    # KaiDump omits the TLV entirely when the open was unsigned; readers
+    # must then see no codeinfo and fall back to donor behaviour.
+    block = serialize([(0x0001, b"main.npdm")])
+    assert field(block, CODEINFO_TYPE) is None
+
+
+def test_unknown_tlv_is_skipped():
+    # Old readers ignore unknown types; a codeinfo record must not disturb
+    # lookup of neighbouring records.
+    block = serialize([(CODEINFO_TYPE, make_codeinfo()), (0x0005, b"Game")])
+    assert field(block, 0x0005) == b"Game"
+    assert field(block, 0x0009) is None
+
+
+def test_first_duplicate_wins():
+    # KaiDump adds the package-level record before view->meta and drops
+    # later duplicates after a stable sort by type.
+    block = serialize([(CODEINFO_TYPE, make_codeinfo()), (CODEINFO_TYPE, b"stale")])
+    assert field(block, CODEINFO_TYPE) == make_codeinfo()
+
+
+def test_is_signed_offset():
+    assert make_codeinfo(signed=True)[IS_SIGNED_OFFSET] == 1
+    assert make_codeinfo(signed=False)[IS_SIGNED_OFFSET] == 0
+    # KaiDump emits only when is_signed; SeedSwap re-checks this byte and
+    # the RSA signature (npdm_code_info_ok) before trusting the TLV.
+    assert CODEINFO_SIZE == 0x180 + 32 + 1 + 3
+
+
+if __name__ == "__main__":
+    test_round_trip()
+    test_unsigned_is_not_emitted()
+    test_unknown_tlv_is_skipped()
+    test_first_duplicate_wins()
+    test_is_signed_offset()
+    print("codeinfo TLV format tests passed")

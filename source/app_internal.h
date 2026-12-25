@@ -275,7 +275,8 @@ bool handle_input(u64 down, PadState *pad);
 /* Content access and extracted export. */
 Result open_title_exefs(FsFileSystem *out, u64 application_id,
                         const NsApplicationContentMetaStatus *status,
-                        const NsApplicationContentMetaStatus *original_status);
+                        const NsApplicationContentMetaStatus *original_status,
+                        FsCodeInfo *code_info);
 Result open_data_storage_by_path(FsStorage *out, const char *path,
                                  FsContentAttributes attributes,
                                  u32 proxy_type);

@@ -780,6 +780,14 @@ static Result build_package_meta(PlanPackage *package, const NupMount *view) {
     add_meta_record(records, &count, NUP_TLV_SOURCE_DUMP, source_dump,
                     sizeof(source_dump) - 1);
 
+    /* Signed FsCodeInfo for this program, as returned by the fsp-ldr
+       code-filesystem open. Package-level, so it wins over any duplicate
+       in view->meta below. Omitted when the open was unsigned. */
+    if (view->code_info_signed && view->code_info.is_signed)
+        add_meta_record(records, &count, NUP_TLV_CODEINFO,
+                        &view->code_info,
+                        (uint32_t)sizeof(view->code_info));
+
     const uint8_t *extra = view->meta;
     for (size_t at = 0; extra && at + 8 <= view->meta_size;) {
         uint16_t type = (uint16_t)(extra[at] | extra[at + 1] << 8);
