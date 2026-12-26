@@ -2745,7 +2745,9 @@ static StandaloneContentType probe_standalone_content_type(
    so the caller skips the companion RomFS merge. Route 1 probes the
    program's own RomFS through the self-route mount on a scratch device
    ("kdprobe"), unmounting it afterwards, so the primary "kdrom" mount
-   and the fallback mount are undisturbed. */
+   and the fallback mount are undisturbed. The self-route mount closes
+   and reopens the self-FS session as it goes, so the probe restores the
+   (active, matched, own-index) triple it found on entry. */
 bool probe_program_standalone(u64 application_id, u64 runtime_id,
                               u8 program_index) {
     if (program_index == PROGRAM_INDEX_AUTO ||
@@ -2757,6 +2759,7 @@ bool probe_program_standalone(u64 application_id, u64 runtime_id,
     const StandaloneContentType type =
         probe_standalone_content_type(program_index);
 
+    const bool active_before = g_self_fs_active;
     const bool matched_before = g.romfs_self_matched;
     const u8 own_before = g_self_own_program_index;
     const int previous = g_program_index_override;
@@ -2765,6 +2768,21 @@ bool probe_program_standalone(u64 application_id, u64 runtime_id,
     const Result probe_result = mount_self_title_romfs_device(
         application_id, &probe_device, "kdprobe", true);
     g_program_index_override = previous;
+    /* mount_self_title_romfs_device closes the session on entry and
+       leaves it closed on most failure paths (open on success), so
+       restore the active flag together with the bookkeeping it resets:
+       a closed session here would make the fallback skip its self route
+       and a stale own-index would make it use cmd 200 for the wrong
+       program. Restore after any close/open so the reset own-index
+       (0) cannot overwrite own_before. */
+    if (active_before && !g_self_fs_active) {
+        const Result restore_result = open_self_filesystem_session();
+        if (R_FAILED(restore_result))
+            log_line("standalone-check self-session-restore result=0x%08x",
+                     restore_result);
+    } else if (!active_before && g_self_fs_active) {
+        close_self_filesystem_session();
+    }
     g.romfs_self_matched = matched_before;
     g_self_own_program_index = own_before;
 
@@ -2773,6 +2791,13 @@ bool probe_program_standalone(u64 application_id, u64 runtime_id,
         mount = STANDALONE_MOUNT_OK;
         if (probe_device) romfsUnmount("kdprobe");
         else fsdevUnmountDevice("kdprobe");
+    } else if (R_VALUE(probe_result) ==
+               R_VALUE(MAKERESULT(Module_Libnx, LibnxError_NotFound))) {
+        /* NotFound is the self-route's "not launched through this title"
+           (or program absent from the selected meta) signal: the mount
+           route could not probe at all, which is inconclusive, not a
+           conclusive failure. Header-check and mount failures stay FAIL. */
+        mount = STANDALONE_MOUNT_UNKNOWN;
     }
     log_line("standalone-check id=%016llX type=%s mount=%s",
              (unsigned long long)runtime_id,
@@ -2780,8 +2805,10 @@ bool probe_program_standalone(u64 application_id, u64 runtime_id,
              standalone_mount_result_name(mount));
     if (standalone_fallback_decision(type, mount) ==
         STANDALONE_DECISION_SKIP_FALLBACK) {
-        log_line("standalone-program1-skip-fallback id=%016llX type=1 mount=ok",
-                 (unsigned long long)runtime_id);
+        log_line("standalone-program1-skip-fallback id=%016llX type=%s mount=%s",
+                 (unsigned long long)runtime_id,
+                 standalone_content_type_name(type),
+                 standalone_mount_result_name(mount));
         return true;
     }
     if ((type == STANDALONE_TYPE_FULL && mount == STANDALONE_MOUNT_FAIL) ||
