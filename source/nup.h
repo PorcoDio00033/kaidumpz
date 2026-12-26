@@ -107,7 +107,10 @@ typedef struct {
     size_t meta_size;
     /* FsCodeInfo returned by the fsp-ldr code-filesystem open for this
        package's program, retained only when the open succeeded and
-       is_signed. build_package_meta emits it as NUP_TLV_CODEINFO. */
+       is_signed. build_package_meta emits it as NUP_TLV_CODEINFO for
+       .nup output; tree output (extracted, TAR, FTP, USB) writes the
+       same raw bytes as a codeinfo.bin next to the package's exefs/ and
+       romfs/. Unsigned opens produce neither. */
     FsCodeInfo code_info;
     bool code_info_signed;
     /* Set when the mounted content is not the version or title ID the input

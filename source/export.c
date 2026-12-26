@@ -586,6 +586,18 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
     if (R_SUCCEEDED(result) && captured_code_info.is_signed) {
         mount->code_info = captured_code_info;
         mount->code_info_signed = true;
+        log_line("nup-codeinfo-captured choice=%u kind=%u program=%u mode=%s size=%zu",
+                 input->source_id, choice->kind, input->program_index,
+                 g.output_format == OUTPUT_NUP ? "nup"
+                     : g.output_format == OUTPUT_TAR ? "tar" : "extracted",
+                 sizeof(captured_code_info));
+    } else if (R_SUCCEEDED(result) && context->exefs_active) {
+        /* An ExeFS was mounted but its open was unsigned: no codeinfo TLV
+           or tree sidecar will be emitted for this package. */
+        log_line("nup-codeinfo-omitted choice=%u kind=%u program=%u mode=%s reason=unsigned",
+                 input->source_id, choice->kind, input->program_index,
+                 g.output_format == OUTPUT_NUP ? "nup"
+                     : g.output_format == OUTPUT_TAR ? "tar" : "extracted");
     }
     if (R_SUCCEEDED(result) && context->exefs_active) {
         snprintf(mount->exefs, sizeof(mount->exefs), "kdnexe:/");

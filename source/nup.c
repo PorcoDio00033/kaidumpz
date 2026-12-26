@@ -14,6 +14,8 @@
 
 #include <switch/crypto/sha256.h>
 
+void log_line(const char *format, ...);
+
 #define NUP_HEADER_SIZE 0x80
 #define NUP_NO_DIR UINT32_MAX
 #define NUP_ALIGN 16
@@ -65,6 +67,11 @@ typedef struct {
     NupControlFile *control_files;
     size_t control_file_count;
     uint8_t *control_data;
+    /* Signed FsCodeInfo for this package's program, copied from the
+       mount. Tree output writes it as codeinfo.bin; .nup output carries
+       it in the package meta instead (build_package_meta). */
+    FsCodeInfo code_info;
+    bool code_info_signed;
 } PlanPackage;
 
 typedef struct {
@@ -783,10 +790,14 @@ static Result build_package_meta(PlanPackage *package, const NupMount *view) {
     /* Signed FsCodeInfo for this program, as returned by the fsp-ldr
        code-filesystem open. Package-level, so it wins over any duplicate
        in view->meta below. Omitted when the open was unsigned. */
-    if (view->code_info_signed && view->code_info.is_signed)
+    if (view->code_info_signed && view->code_info.is_signed) {
         add_meta_record(records, &count, NUP_TLV_CODEINFO,
                         &view->code_info,
                         (uint32_t)sizeof(view->code_info));
+        log_line("nup-codeinfo-tlv title=%016llX size=%zu",
+                 (unsigned long long)package->title_id,
+                 sizeof(view->code_info));
+    }
 
     const uint8_t *extra = view->meta;
     for (size_t at = 0; extra && at + 8 <= view->meta_size;) {
@@ -1032,6 +1043,14 @@ static Result scan_sources(Plan *plan, const NupInput *inputs,
                     merged_bytes);
             }
         }
+        if (R_SUCCEEDED(result) && view.code_info_signed &&
+            view.code_info.is_signed) {
+            package->code_info = view.code_info;
+            package->code_info_signed = true;
+            log_line("nup-codeinfo-retained package=%zu title=%016llX size=%zu",
+                     i, (unsigned long long)package->title_id,
+                     sizeof(package->code_info));
+        }
         if (R_SUCCEEDED(result))
             result = build_package_meta(package, &view);
         if (R_SUCCEEDED(result))
@@ -1129,6 +1148,29 @@ static Result tree_add_control_files(NupArchive *archive,
             return MAKERESULT(Module_Libnx, LibnxError_BadInput);
         result = tree_add_memory(archive, path, files[i].data, files[i].size);
     }
+    return result;
+}
+
+/* The signed FsCodeInfo of a program package, as a raw codeinfo.bin next
+   to its exefs/ and romfs/ (like control.nacp). Same bytes as the .nup
+   TLV 0x000B payload, without the TLV header. Unsigned opens have no
+   code_info_signed and produce no file. */
+static Result tree_add_codeinfo(NupArchive *archive,
+                                const PlanPackage *package,
+                                const char *prefix) {
+    if (!package->code_info_signed || !package->code_info.is_signed)
+        return 0;
+    char path[FS_MAX_PATH];
+    const int length = snprintf(path, sizeof(path), "%s/codeinfo.bin",
+                                prefix);
+    if (length < 0 || (size_t)length >= sizeof(path))
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    Result result = tree_add_memory(archive, path,
+                                    (const uint8_t *)&package->code_info,
+                                    (uint32_t)sizeof(package->code_info));
+    if (R_SUCCEEDED(result))
+        log_line("nup-codeinfo-file path=%s size=%zu", path,
+                 sizeof(package->code_info));
     return result;
 }
 
@@ -1243,9 +1285,13 @@ static Result build_tree(NupArchive *archive) {
         if (R_SUCCEEDED(result) && (layout == NUP_LAYOUT_GAME ||
                                     layout == NUP_LAYOUT_GAME_PROGRAM ||
                                     layout == NUP_LAYOUT_FOLDER ||
-                                    layout == NUP_LAYOUT_BASE))
+                                    layout == NUP_LAYOUT_BASE)) {
             result = tree_add_control_files(
                 archive, &archive->plan.packages[i], prefix);
+            if (R_SUCCEEDED(result))
+                result = tree_add_codeinfo(
+                    archive, &archive->plan.packages[i], prefix);
+        }
     }
     if (R_SUCCEEDED(result) && tree_has_editions(archive))
         result = tree_add_memory(archive, "README.txt",

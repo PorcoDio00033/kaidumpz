@@ -1221,6 +1221,29 @@ Result mount_base_title_romfs(u64 application_id, bool *romfs_device) {
 
 /* ExeFS ------------------------------------------------------------------ */
 
+/* Logs whether the FsCodeInfo from a code-filesystem open was retained
+   for dumping (NUP TLV 0x000B / tree codeinfo.bin) or dropped, with a
+   SHA-256 fingerprint of the raw struct so dumps can be correlated
+   without printing the 0x180-byte signature. Only called when a caller
+   asked for the code info. */
+static void log_code_info_retention(u64 program_id, const FsCodeInfo *code_info,
+                                    FsCodeInfo *code_info_out, Result result) {
+    const bool signed_ok = R_SUCCEEDED(result) && code_info->is_signed;
+    const bool retained = signed_ok && code_info_out != NULL;
+    char digest[SHA256_HASH_SIZE * 2 + 1];
+    if (retained) {
+        uint8_t hash[SHA256_HASH_SIZE];
+        sha256CalculateHash(hash, code_info, sizeof(*code_info));
+        for (size_t i = 0; i < sizeof(hash); ++i)
+            snprintf(digest + i * 2, 3, "%02X", hash[i]);
+    } else {
+        snprintf(digest, sizeof(digest), "-");
+    }
+    log_line("exefs-codeinfo program=%016llX signed=%u result=0x%08x retained=%u size=%zu sha256=%s",
+             (unsigned long long)program_id, (unsigned)code_info->is_signed,
+             result, (unsigned)retained, sizeof(*code_info), digest);
+}
+
 static Result open_code_filesystem(FsFileSystem *out, u64 program_id,
                                    u8 storage_id, u8 attributes,
                                    FsCodeInfo *code_info_out) {
@@ -1259,8 +1282,12 @@ static Result open_code_filesystem(FsFileSystem *out, u64 program_id,
              result,
              (unsigned long long)(armTicksToNs(
                  armGetSystemTick() - started) / 1000));
-    if (R_SUCCEEDED(result) && code_info.is_signed && code_info_out)
-        *code_info_out = code_info;
+    if (code_info_out) {
+        if (R_SUCCEEDED(result) && code_info.is_signed)
+            *code_info_out = code_info;
+        log_code_info_retention(program_id, &code_info, code_info_out,
+                                result);
+    }
     return result;
 }
 

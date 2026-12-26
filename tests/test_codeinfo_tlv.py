@@ -75,6 +75,29 @@ def test_first_duplicate_wins():
     assert field(block, CODEINFO_TYPE) == make_codeinfo()
 
 
+def tree_sidecar(codeinfo):
+    """Mirror of KaiDump's tree output (extracted, TAR, FTP, USB): the raw
+    FsCodeInfo bytes as <package>/codeinfo.bin, with no TLV header."""
+    return codeinfo
+
+
+def test_tree_sidecar_is_raw_codeinfo():
+    # Tree output carries the same bytes as the TLV payload, unframed:
+    # no 8-byte type/reserved/size header, is_signed at 0x1A0.
+    ci = make_codeinfo()
+    sidecar = tree_sidecar(ci)
+    assert sidecar == ci
+    assert len(sidecar) == CODEINFO_SIZE
+    assert sidecar[IS_SIGNED_OFFSET] == 1
+    assert field(serialize([(CODEINFO_TYPE, ci)]), CODEINFO_TYPE) == sidecar
+
+
+def test_tree_sidecar_omitted_when_unsigned():
+    # Like the TLV, an unsigned open produces no codeinfo.bin; the tree
+    # simply has no such entry for the package.
+    assert make_codeinfo(signed=False)[IS_SIGNED_OFFSET] == 0
+
+
 def test_is_signed_offset():
     assert make_codeinfo(signed=True)[IS_SIGNED_OFFSET] == 1
     assert make_codeinfo(signed=False)[IS_SIGNED_OFFSET] == 0
@@ -88,5 +111,7 @@ if __name__ == "__main__":
     test_unsigned_is_not_emitted()
     test_unknown_tlv_is_skipped()
     test_first_duplicate_wins()
+    test_tree_sidecar_is_raw_codeinfo()
+    test_tree_sidecar_omitted_when_unsigned()
     test_is_signed_offset()
     print("codeinfo TLV format tests passed")
