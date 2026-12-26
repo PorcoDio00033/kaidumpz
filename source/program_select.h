@@ -43,6 +43,35 @@ bool switch2_edition_fallback_program(const GameProgramList *list,
                                       uint8_t chosen_program_index,
                                       uint8_t *out_fallback_index);
 
+/* Standalone detection for a Switch 2 Edition program (program 1) whose
+   RomFS is self-contained: the companion Switch 1 RomFS must not be merged
+   into its .nup. Two independent routes are always run and must agree:
+   Route 2 reports the content type (full Program NCA vs a delta over the
+   base program), Route 1 reports whether the program's own RomFS mounts
+   standalone. Only full + mount-ok skips the fallback merge; disagreement
+   or an inconclusive route keeps the pre-existing merge behaviour. */
+typedef enum {
+    STANDALONE_TYPE_FULL = 0,
+    STANDALONE_TYPE_PATCH,
+    STANDALONE_TYPE_UNKNOWN,
+} StandaloneContentType;
+
+typedef enum {
+    STANDALONE_MOUNT_OK = 0,
+    STANDALONE_MOUNT_FAIL,
+    STANDALONE_MOUNT_UNKNOWN,
+} StandaloneMountResult;
+
+typedef enum {
+    STANDALONE_DECISION_MERGE = 0,
+    STANDALONE_DECISION_SKIP_FALLBACK,
+} StandaloneDecision;
+
+StandaloneDecision standalone_fallback_decision(StandaloneContentType type,
+                                                StandaloneMountResult mount);
+const char *standalone_content_type_name(StandaloneContentType type);
+const char *standalone_mount_result_name(StandaloneMountResult mount);
+
 /* Returns the slot [0..list->count-1] of the preferred program to pack in a
    single-base NUP (Switch 2 native program when present, otherwise platform
    match or program 0), or -1 if the list is empty. */

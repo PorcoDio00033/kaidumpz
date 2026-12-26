@@ -1140,6 +1140,10 @@ static Result mount_native_title_romfs(u64 application_id,
                                        bool *romfs_device);
 static Result mount_self_title_romfs(u64 application_id,
                                      bool *romfs_device);
+static Result mount_self_title_romfs_device(u64 application_id,
+                                            bool *romfs_device,
+                                            const char *device_name,
+                                            bool check_header);
 
 Result mount_title_romfs(u64 application_id, bool *romfs_device) {
     Result self_result = mount_self_title_romfs(application_id, romfs_device);
@@ -2586,8 +2590,12 @@ static u64 program_runtime_id(const NsApplicationContentMetaStatus *status,
     return R_SUCCEEDED(result) ? runtime_program_id : 0;
 }
 
-static Result mount_self_title_romfs(u64 application_id,
-                                     bool *romfs_device) {
+static Result mount_self_title_romfs_device(u64 application_id,
+                                            bool *romfs_device,
+                                            const char *device_name,
+                                            bool check_header) {
+    if (!device_name || !device_name[0] || !romfs_device)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     close_self_filesystem_session();
     g.romfs_self_matched = false;
 
@@ -2661,8 +2669,19 @@ static Result mount_self_title_romfs(u64 application_id,
         Result size_result = fsStorageGetSize(&storage, &size);
         log_line("romfs-self-storage size-result=0x%08x size=%lld",
                  size_result, (long long)size);
-        result = romfsMountFromStorage(storage, 0, "kdrom");
-        log_line("romfs-self-mount result=0x%08x", result);
+        if (check_header && !storage_has_romfs_header(&storage)) {
+            /* A patch/BKTR RomFS has no RomFS header of its own: it is a
+               delta over another program, not a self-contained RomFS. */
+            fsStorageClose(&storage);
+            result = MAKERESULT(Module_Libnx, LibnxError_InvalidArgument);
+            log_line("romfs-self-header-check device=%s result=0x%08x: patch RomFS, not self-contained",
+                     device_name, result);
+            close_self_filesystem_session();
+            return result;
+        }
+        result = romfsMountFromStorage(storage, 0, device_name);
+        log_line("romfs-self-mount device=%s result=0x%08x", device_name,
+                 result);
         if (R_SUCCEEDED(result)) {
             *romfs_device = true;
             return 0;
@@ -2671,6 +2690,108 @@ static Result mount_self_title_romfs(u64 application_id,
 
     close_self_filesystem_session();
     return result;
+}
+
+static Result mount_self_title_romfs(u64 application_id,
+                                     bool *romfs_device) {
+    return mount_self_title_romfs_device(application_id, romfs_device,
+                                         "kdrom", false);
+}
+
+/* Route 2 of the standalone check: classify the chosen program's content
+   entry in the active meta (Patch when installed, else Application). A
+   Program entry in the base meta is full. In a Patch meta it is a delta
+   when the base meta already carries a program with the same runtime ID,
+   and full when the Patch adds that program (the same distinction
+   mount_native_status_romfs() already relies on). Reuses the existing
+   content-info resolution; no new NCM/FS calls. */
+static StandaloneContentType probe_standalone_content_type(
+    u8 program_index) {
+    const NsApplicationContentMetaStatus *base =
+        find_program_status(NcmContentMetaType_Application);
+    const NsApplicationContentMetaStatus *update =
+        find_active_patch_status(base);
+    const NsApplicationContentMetaStatus *selected = update ? update : base;
+    if (!selected) return STANDALONE_TYPE_UNKNOWN;
+
+    char path[FS_MAX_PATH] = {0};
+    FsContentAttributes attributes = 0;
+    u64 runtime_id = 0;
+    u8 resolved_index = 0;
+    const int previous = g_program_index_override;
+    g_program_index_override = program_index;
+    Result result = resolve_installed_content_info(
+        selected, NcmContentType_Program, path, sizeof(path), &attributes,
+        &runtime_id, &resolved_index);
+    g_program_index_override = previous;
+    if (R_FAILED(result) || !runtime_id) return STANDALONE_TYPE_UNKNOWN;
+    if (selected->meta_type == NcmContentMetaType_Application)
+        return STANDALONE_TYPE_FULL;
+    if (selected->meta_type != NcmContentMetaType_Patch || !base ||
+        base == selected)
+        return STANDALONE_TYPE_UNKNOWN;
+    u8 indices[8] = {0};
+    const s32 count = list_program_indices(base, indices, 8);
+    for (s32 i = 0; i < count; ++i) {
+        if (program_runtime_id(base, indices[i], NULL) == runtime_id)
+            return STANDALONE_TYPE_PATCH;
+    }
+    return STANDALONE_TYPE_FULL;
+}
+
+/* Runs both standalone routes for a Switch 2 Edition program whose
+   fallback merge was planned, and logs both results unconditionally.
+   Returns true only when both routes agree the program is standalone,
+   so the caller skips the companion RomFS merge. Route 1 probes the
+   program's own RomFS through the self-route mount on a scratch device
+   ("kdprobe"), unmounting it afterwards, so the primary "kdrom" mount
+   and the fallback mount are undisturbed. */
+bool probe_program_standalone(u64 application_id, u64 runtime_id,
+                              u8 program_index) {
+    if (program_index == PROGRAM_INDEX_AUTO ||
+        program_index == PROGRAM_INDEX_ALL) {
+        log_line("standalone-check id=%016llX type=unknown mount=unknown",
+                 (unsigned long long)runtime_id);
+        return false;
+    }
+    const StandaloneContentType type =
+        probe_standalone_content_type(program_index);
+
+    const bool matched_before = g.romfs_self_matched;
+    const u8 own_before = g_self_own_program_index;
+    const int previous = g_program_index_override;
+    g_program_index_override = program_index;
+    bool probe_device = false;
+    const Result probe_result = mount_self_title_romfs_device(
+        application_id, &probe_device, "kdprobe", true);
+    g_program_index_override = previous;
+    g.romfs_self_matched = matched_before;
+    g_self_own_program_index = own_before;
+
+    StandaloneMountResult mount = STANDALONE_MOUNT_FAIL;
+    if (R_SUCCEEDED(probe_result)) {
+        mount = STANDALONE_MOUNT_OK;
+        if (probe_device) romfsUnmount("kdprobe");
+        else fsdevUnmountDevice("kdprobe");
+    }
+    log_line("standalone-check id=%016llX type=%s mount=%s",
+             (unsigned long long)runtime_id,
+             standalone_content_type_name(type),
+             standalone_mount_result_name(mount));
+    if (standalone_fallback_decision(type, mount) ==
+        STANDALONE_DECISION_SKIP_FALLBACK) {
+        log_line("standalone-program1-skip-fallback id=%016llX type=1 mount=ok",
+                 (unsigned long long)runtime_id);
+        return true;
+    }
+    if ((type == STANDALONE_TYPE_FULL && mount == STANDALONE_MOUNT_FAIL) ||
+        (type == STANDALONE_TYPE_PATCH && mount == STANDALONE_MOUNT_OK)) {
+        log_line("standalone-check-disagree id=%016llX type=%s mount=%s",
+                 (unsigned long long)runtime_id,
+                 standalone_content_type_name(type),
+                 standalone_mount_result_name(mount));
+    }
+    return false;
 }
 
 void unmount_title_romfs(const char *name, bool romfs_device) {
