@@ -526,10 +526,17 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
        both results and only skips on agreement. */
     bool standalone_skip = false;
     if (R_SUCCEEDED(result) && input->has_fallback_romfs &&
-        context->romfs_active && pin->fallback_mode != MOUNT_PIN_ABSENT)
+        context->romfs_active && pin->fallback_mode != MOUNT_PIN_ABSENT) {
+        /* The probe must evaluate the meta the primary RomFS actually
+           mounted: a base-only primary (pinned, degraded, or a Base
+           choice) mounted the base program, not the Patch. The fallback
+           pin below only governs the companion mount, not the primary. */
+        const bool primary_base_only =
+            base_only || choice->kind == CONTENT_BASE;
         standalone_skip = probe_program_standalone(
             g.applications[g.selected].record.application_id,
-            input->title_id, input->program_index);
+            input->title_id, input->program_index, primary_base_only);
+    }
     if (!standalone_skip && R_SUCCEEDED(result) && input->has_fallback_romfs &&
         context->romfs_active && pin->fallback_mode != MOUNT_PIN_ABSENT) {
         bool fallback_device = false;

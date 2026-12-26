@@ -1143,7 +1143,7 @@ static Result mount_self_title_romfs(u64 application_id,
 static Result mount_self_title_romfs_device(u64 application_id,
                                             bool *romfs_device,
                                             const char *device_name,
-                                            bool check_header);
+                                            bool check_header, bool base_only);
 
 Result mount_title_romfs(u64 application_id, bool *romfs_device) {
     Result self_result = mount_self_title_romfs(application_id, romfs_device);
@@ -2593,7 +2593,7 @@ static u64 program_runtime_id(const NsApplicationContentMetaStatus *status,
 static Result mount_self_title_romfs_device(u64 application_id,
                                             bool *romfs_device,
                                             const char *device_name,
-                                            bool check_header) {
+                                            bool check_header, bool base_only) {
     if (!device_name || !device_name[0] || !romfs_device)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     close_self_filesystem_session();
@@ -2608,7 +2608,10 @@ static Result mount_self_title_romfs_device(u64 application_id,
         find_program_status(NcmContentMetaType_Application);
     const NsApplicationContentMetaStatus *update =
         find_active_patch_status(base);
-    const NsApplicationContentMetaStatus *selected = update ? update : base;
+    /* A base-only primary mounted the base program, not the Patch: probe
+       that same meta, not the update. */
+    const NsApplicationContentMetaStatus *selected =
+        base_only ? base : (update ? update : base);
 
     /* The Program this export wants, and the one KaiDump is running as. */
     u8 wanted_index = g_program_index_override >= 0
@@ -2662,8 +2665,12 @@ static Result mount_self_title_romfs_device(u64 application_id,
     g_self_own_program_index = own_index;
 
     FsStorage storage = {0};
+    /* With check_header, skip cmd 200: it returns the merged RomFS built
+       for the running process, which has a header even when this program's
+       own RomFS is a delta. The header check must see the by-index cmd 205
+       storage instead. */
     Result result = open_self_data_storage(
-        &storage, wanted_index == own_index, wanted_index);
+        &storage, wanted_index == own_index && !check_header, wanted_index);
     if (R_SUCCEEDED(result)) {
         s64 size = 0;
         Result size_result = fsStorageGetSize(&storage, &size);
@@ -2695,7 +2702,7 @@ static Result mount_self_title_romfs_device(u64 application_id,
 static Result mount_self_title_romfs(u64 application_id,
                                      bool *romfs_device) {
     return mount_self_title_romfs_device(application_id, romfs_device,
-                                         "kdrom", false);
+                                         "kdrom", false, false);
 }
 
 /* Route 2 of the standalone check: classify the chosen program's content
@@ -2706,12 +2713,15 @@ static Result mount_self_title_romfs(u64 application_id,
    mount_native_status_romfs() already relies on). Reuses the existing
    content-info resolution; no new NCM/FS calls. */
 static StandaloneContentType probe_standalone_content_type(
-    u8 program_index) {
+    u8 program_index, bool base_only) {
     const NsApplicationContentMetaStatus *base =
         find_program_status(NcmContentMetaType_Application);
     const NsApplicationContentMetaStatus *update =
         find_active_patch_status(base);
-    const NsApplicationContentMetaStatus *selected = update ? update : base;
+    /* A base-only primary mounted the base program, not the Patch: classify
+       the base entry, not the update's. */
+    const NsApplicationContentMetaStatus *selected =
+        base_only ? base : (update ? update : base);
     if (!selected) return STANDALONE_TYPE_UNKNOWN;
 
     char path[FS_MAX_PATH] = {0};
@@ -2732,9 +2742,15 @@ static StandaloneContentType probe_standalone_content_type(
         return STANDALONE_TYPE_UNKNOWN;
     u8 indices[8] = {0};
     const s32 count = list_program_indices(base, indices, 8);
+    /* list_program_indices returns 0 on a scan failure as well as on a
+       genuinely empty base meta, and program_runtime_id returns 0 on a
+       resolution failure: neither can prove the Patch entry is full, so
+       fail closed to UNKNOWN (merge) instead of falling through to FULL. */
+    if (count <= 0) return STANDALONE_TYPE_UNKNOWN;
     for (s32 i = 0; i < count; ++i) {
-        if (program_runtime_id(base, indices[i], NULL) == runtime_id)
-            return STANDALONE_TYPE_PATCH;
+        const u64 base_id = program_runtime_id(base, indices[i], NULL);
+        if (!base_id) return STANDALONE_TYPE_UNKNOWN;
+        if (base_id == runtime_id) return STANDALONE_TYPE_PATCH;
     }
     return STANDALONE_TYPE_FULL;
 }
@@ -2749,7 +2765,7 @@ static StandaloneContentType probe_standalone_content_type(
    and reopens the self-FS session as it goes, so the probe restores the
    (active, matched, own-index) triple it found on entry. */
 bool probe_program_standalone(u64 application_id, u64 runtime_id,
-                              u8 program_index) {
+                              u8 program_index, bool base_only) {
     if (program_index == PROGRAM_INDEX_AUTO ||
         program_index == PROGRAM_INDEX_ALL) {
         log_line("standalone-check id=%016llX type=unknown mount=unknown",
@@ -2757,7 +2773,7 @@ bool probe_program_standalone(u64 application_id, u64 runtime_id,
         return false;
     }
     const StandaloneContentType type =
-        probe_standalone_content_type(program_index);
+        probe_standalone_content_type(program_index, base_only);
 
     const bool active_before = g_self_fs_active;
     const bool matched_before = g.romfs_self_matched;
@@ -2766,7 +2782,7 @@ bool probe_program_standalone(u64 application_id, u64 runtime_id,
     g_program_index_override = program_index;
     bool probe_device = false;
     const Result probe_result = mount_self_title_romfs_device(
-        application_id, &probe_device, "kdprobe", true);
+        application_id, &probe_device, "kdprobe", true, base_only);
     g_program_index_override = previous;
     /* mount_self_title_romfs_device closes the session on entry and
        leaves it closed on most failure paths (open on success), so
@@ -2783,8 +2799,13 @@ bool probe_program_standalone(u64 application_id, u64 runtime_id,
     } else if (!active_before && g_self_fs_active) {
         close_self_filesystem_session();
     }
-    g.romfs_self_matched = matched_before;
-    g_self_own_program_index = own_before;
+    /* Only restore the matched/own-index bookkeeping when the session is
+       back in its entry state: restoring it after a failed reopen would
+       claim a live self-route match with no session open. */
+    if (g_self_fs_active == active_before) {
+        g.romfs_self_matched = matched_before;
+        g_self_own_program_index = own_before;
+    }
 
     StandaloneMountResult mount = STANDALONE_MOUNT_FAIL;
     if (R_SUCCEEDED(probe_result)) {

@@ -293,7 +293,7 @@ Result mount_base_title_romfs(u64 application_id, bool *romfs_device);
    program's RomFS is self-contained, so the caller skips the merge.
    .nup exports only; Extracted/TAR paths never call this. */
 bool probe_program_standalone(u64 application_id, u64 runtime_id,
-                              u8 program_index);
+                              u8 program_index, bool base_only);
 /* Mounts a companion Switch 1 program's RomFS under a separate device name
    (e.g. "kdrom0") without disturbing the primary "kdrom" mount or its global
    self/native FS session. Must be unmounted BEFORE unmount_title_romfs(). */
