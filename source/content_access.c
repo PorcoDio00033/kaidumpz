@@ -2680,7 +2680,7 @@ static Result mount_self_title_romfs_device(u64 application_id,
             /* A patch/BKTR RomFS has no RomFS header of its own: it is a
                delta over another program, not a self-contained RomFS. */
             fsStorageClose(&storage);
-            result = MAKERESULT(Module_Libnx, LibnxError_InvalidArgument);
+            result = MAKERESULT(Module_Libnx, LibnxError_BadInput);
             log_line("romfs-self-header-check device=%s result=0x%08x: patch RomFS, not self-contained",
                      device_name, result);
             close_self_filesystem_session();
