@@ -128,6 +128,34 @@ bool switch2_edition_fallback_program(const GameProgramList *list,
     return true;
 }
 
+StandaloneDecision standalone_fallback_decision(StandaloneContentType type,
+                                                StandaloneMountResult mount) {
+    /* Skip only when both routes conclusively agree the program is
+       standalone. Disagreement or an inconclusive route merges, so a
+       false standalone verdict can never break a patch-based title. */
+    if (type == STANDALONE_TYPE_FULL && mount == STANDALONE_MOUNT_OK)
+        return STANDALONE_DECISION_SKIP_FALLBACK;
+    return STANDALONE_DECISION_MERGE;
+}
+
+const char *standalone_content_type_name(StandaloneContentType type) {
+    switch (type) {
+        case STANDALONE_TYPE_FULL: return "full";
+        case STANDALONE_TYPE_PATCH: return "patch";
+        case STANDALONE_TYPE_UNKNOWN: return "unknown";
+    }
+    return "unknown";
+}
+
+const char *standalone_mount_result_name(StandaloneMountResult mount) {
+    switch (mount) {
+        case STANDALONE_MOUNT_OK: return "ok";
+        case STANDALONE_MOUNT_FAIL: return "fail";
+        case STANDALONE_MOUNT_UNKNOWN: return "unknown";
+    }
+    return "unknown";
+}
+
 void format_nup_program_label(const GameProgramList *list, int slot,
                               char *out, size_t out_size) {
     if (!out || !out_size) return;
