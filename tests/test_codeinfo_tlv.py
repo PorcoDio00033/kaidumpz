@@ -106,6 +106,20 @@ def test_is_signed_offset():
     assert CODEINFO_SIZE == 0x180 + 32 + 1 + 3
 
 
+def test_seedswap_home_refused():
+    # A SeedSwap HOME install must be refused at export time: dumping it
+    # would capture a donor-fitted main.npdm and a donor code info.
+    # code_verification.bin is written for every HOME install, and
+    # standin.seedswap when a stand-in module is injected into exefs,
+    # so both must be find_active_kaihen_overlay markers (not just a
+    # codeinfo guard).
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent
+           / "source" / "content_access.c").read_text()
+    overlay = src[src.index("find_active_kaihen_overlay"):]
+    markers = overlay.split("static const char *const overlay_dirs")[0]
+    assert '"code_verification.bin"' in markers
+    assert '"standin.seedswap"' in markers
 if __name__ == "__main__":
     test_round_trip()
     test_unsigned_is_not_emitted()
@@ -114,4 +128,5 @@ if __name__ == "__main__":
     test_tree_sidecar_is_raw_codeinfo()
     test_tree_sidecar_omitted_when_unsigned()
     test_is_signed_offset()
+    test_seedswap_home_refused()
     print("codeinfo TLV format tests passed")

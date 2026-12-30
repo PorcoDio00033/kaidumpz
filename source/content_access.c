@@ -3490,6 +3490,14 @@ bool find_active_kaihen_overlay(u64 application_id, char *out_path,
         "romfs.bin.00",
         "romfs.replace",
         "exefs/main.npdm",
+        /* SeedSwap HOME installs: code_verification.bin is written for
+           every such install. standin.seedswap is written too when a
+           stand-in module is injected into exefs (HOME installs via
+           home_install, hosts via host_dress); refuse on either
+           rather than dump a donor-fitted main.npdm and donor code
+           info. */
+        "code_verification.bin",
+        "standin.seedswap",
     };
 
     for (size_t i = 0; i < id_count; ++i) {
