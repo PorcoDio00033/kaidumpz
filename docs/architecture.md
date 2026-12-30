@@ -42,6 +42,21 @@ open succeeded and `is_signed`. The retention is logged
 its capture per package (`nup-codeinfo-captured` / `nup-codeinfo-omitted`)
 and its emission.
 
+A SeedSwap HOME install is refused at export time, like a LayeredFS
+overlay: `find_active_kaihen_overlay` treats
+`sdmc:/kaihen/contents/<id>/code_verification.bin` — the file SeedSwap
+writes for every HOME install (including USB/MTP installs, which go
+through the same `home_install`) and deletes on removal — and
+`sdmc:/kaihen/contents/<id>/standin.seedswap`, which SeedSwap writes
+into the same folder whenever it injects a stand-in module into
+`exefs/subsdkN` (HOME installs via `home_install`, hosts via
+`host_dress`) — as active overlay markers. Such an install's NCA header is marked `SeedSwCV` and
+its `main.npdm` carries a donor ACID, so dumping it would capture a
+donor-fitted `main.npdm` and a donor code info that verifies against it
+while belonging to another game. KaiDump never sees the raw NCA header,
+so the `FsCodeInfo` hash (SHA-256 of the header body) cannot be
+recomputed here.
+
 For `.nup` output, `build_package_meta` emits the retained codeinfo, raw,
 as meta TLV `0x000B` (`NUP_TLV_CODEINFO`; `sizeof(FsCodeInfo)` bytes,
 `0x1A4` on Switch 2), per package. Readers that do not know the type skip
